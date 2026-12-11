@@ -40,3 +40,18 @@ type TokenizeResponse struct {
 	// TokenStrs are the token strings, set by an engine that supports return_token_strs
 	TokenStrs []string `json:"token_strs"`
 }
+
+// DetokenizeRequest is a request to convert token ids back to text
+type DetokenizeRequest struct {
+	// Model is the model whose tokenizer decodes the ids
+	Model string `json:"model"`
+	// Tokens are the token ids to decode. Pointers tell a null id from 0, and a nil
+	// slice means tokens is missing or null, both rejected by vLLM.
+	Tokens []*uint32 `json:"tokens"`
+}
+
+// DetokenizeResponse is a response for detokenize request
+type DetokenizeResponse struct {
+	// Prompt is the text the token ids decode to
+	Prompt string `json:"prompt"`
+}

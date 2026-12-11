@@ -332,6 +332,138 @@ var _ = Describe("Server", forEachEngine(func() {
 		)
 	})
 
+	Context("detokenize", func() {
+		BeforeEach(func() {
+			if currentEngine != vllmEngine {
+				Skip("the simulator's sglang engine does not serve /detokenize")
+			}
+		})
+
+		tokenized := func(prompt string) func(*http.Client) []int {
+			return func(client *http.Client) []int {
+				reqBody := fmt.Sprintf(`{"model":%q,"prompt":%q}`, common.QwenModelName, prompt)
+				resp, err := client.Post("http://localhost/tokenize", "application/json", strings.NewReader(reqBody))
+				Expect(err).NotTo(HaveOccurred())
+				defer func() {
+					Expect(resp.Body.Close()).To(Succeed())
+				}()
+				body, err := io.ReadAll(resp.Body)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(resp.StatusCode).To(Equal(http.StatusOK), string(body))
+				var tokenizeResp api.TokenizeResponse
+				Expect(json.Unmarshal(body, &tokenizeResp)).To(Succeed())
+				Expect(tokenizeResp.Tokens).NotTo(BeEmpty())
+				ids := make([]int, len(tokenizeResp.Tokens))
+				for i, t := range tokenizeResp.Tokens {
+					ids[i] = int(t)
+				}
+				return ids
+			}
+		}
+		fixed := func(tokens ...int) func(*http.Client) []int {
+			return func(*http.Client) []int { return tokens }
+		}
+
+		// expected is the prompt on 200 and the error param otherwise; "" means no param
+		DescribeTable("/detokenize",
+			func(model string, tokens func(*http.Client) []int, expectedStatus int, expected string) {
+				args := []string{"cmd", "--model", common.QwenModelName, "--mode", common.ModeRandom}
+				client, err := startServerWithArgs(context.TODO(), args)
+				Expect(err).NotTo(HaveOccurred())
+
+				ids, err := json.Marshal(append([]int{}, tokens(client)...))
+				Expect(err).NotTo(HaveOccurred())
+				reqBody := fmt.Sprintf(`{"model":%q,"tokens":%s}`, model, ids)
+				resp, err := client.Post("http://localhost/detokenize", "application/json", strings.NewReader(reqBody))
+				Expect(err).NotTo(HaveOccurred())
+				defer func() {
+					Expect(resp.Body.Close()).To(Succeed())
+				}()
+
+				body, err := io.ReadAll(resp.Body)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(resp.StatusCode).To(Equal(expectedStatus), string(body))
+				Expect(resp.Header.Get("Content-Type")).To(HavePrefix("application/json"))
+
+				if expectedStatus != http.StatusOK {
+					var errResp api.ErrorResponse
+					Expect(json.Unmarshal(body, &errResp)).To(Succeed(), string(body))
+					Expect(errResp.Error.Message).NotTo(BeEmpty())
+					Expect(errResp.Error.Code).To(Equal(expectedStatus))
+					Expect(errResp.Error.Type).To(Equal(api.ErrorCodeToType(expectedStatus)))
+					if expected == "" {
+						Expect(errResp.Error.Param).To(BeNil())
+					} else {
+						Expect(errResp.Error.Param).To(HaveValue(Equal(expected)))
+					}
+					return
+				}
+				// the literal bytes vLLM sends: no \u003c escape for <
+				Expect(string(body)).To(Equal(`{"prompt":"` + expected + `"}`))
+			},
+			Entry("round-trips the tokens of a prompt",
+				common.QwenModelName, tokenized("Hello world"), http.StatusOK, "Hello world"),
+			// ids and prompt from vLLM v0.34.0 serving Qwen/Qwen3-0.6B, decoded here by the
+			// suite's Qwen/Qwen2-VL-2B-Instruct render service, which shares the vocabulary
+			Entry("decodes the ids vLLM gives for Hello world",
+				common.QwenModelName, fixed(9707, 1879), http.StatusOK, "Hello world"),
+			// vLLM's /detokenize keeps special tokens, unlike derender
+			Entry("keeps special tokens",
+				common.QwenModelName, fixed(151644, 9707), http.StatusOK, "<|im_start|>Hello"),
+			Entry("detokenizes no tokens to an empty prompt",
+				common.QwenModelName, fixed(), http.StatusOK, ""),
+			Entry("rejects a negative token id",
+				common.QwenModelName, fixed(-1), http.StatusBadRequest, "body.tokens.0"),
+			Entry("rejects an id above the uint32 range",
+				common.QwenModelName, fixed(4294967296), http.StatusBadRequest, "body.tokens.0"),
+			// vLLM sends param "model" here; the simulator's shared model check sends none
+			Entry("rejects an unknown model",
+				"unknown-model", fixed(9707), http.StatusNotFound, ""),
+		)
+
+		DescribeTable("/detokenize rejects a malformed body",
+			func(reqBody string, expectedParam string) {
+				args := []string{"cmd", "--model", common.QwenModelName, "--mode", common.ModeRandom}
+				client, err := startServerWithArgs(context.TODO(), args)
+				Expect(err).NotTo(HaveOccurred())
+
+				resp, err := client.Post("http://localhost/detokenize", "application/json", strings.NewReader(reqBody))
+				Expect(err).NotTo(HaveOccurred())
+				defer func() {
+					Expect(resp.Body.Close()).To(Succeed())
+				}()
+
+				body, err := io.ReadAll(resp.Body)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(resp.StatusCode).To(Equal(http.StatusBadRequest), string(body))
+				Expect(resp.Header.Get("Content-Type")).To(HavePrefix("application/json"))
+				var errResp api.ErrorResponse
+				Expect(json.Unmarshal(body, &errResp)).To(Succeed(), string(body))
+				Expect(errResp.Error.Code).To(Equal(http.StatusBadRequest))
+				Expect(errResp.Error.Type).To(Equal(api.ErrorCodeToType(http.StatusBadRequest)))
+				if expectedParam == "" {
+					Expect(errResp.Error.Param).To(BeNil())
+				} else {
+					Expect(errResp.Error.Param).To(HaveValue(Equal(expectedParam)))
+				}
+			},
+			Entry("missing tokens", `{}`, "body.tokens"),
+			Entry("null tokens", `{"tokens":null}`, "body.tokens"),
+			Entry("a null id", `{"tokens":[9707,null]}`, "body.tokens.1"),
+			Entry("tokens that are not an array", `{"tokens":"9707"}`, "body.tokens"),
+			Entry("a model that is not a string", `{"model":123,"tokens":[1]}`, "body.model"),
+			Entry("an id given as a string", `{"tokens":["9707"]}`, "body.tokens.0"),
+			Entry("a fractional id", `{"tokens":[1.5]}`, "body.tokens.0"),
+			// vLLM coerces 1.0 to 1
+			Entry("an integral float id", `{"tokens":[1.0]}`, "body.tokens.0"),
+			// no vLLM capture covers these four; "" means no param
+			Entry("an empty body", ``, ""),
+			Entry("a body that is not JSON", `not json`, ""),
+			Entry("a top-level array", `[]`, ""),
+			Entry("a top-level null", `null`, "body.tokens"),
+		)
+	})
+
 	Context("SSL/HTTPS Configuration", func() {
 		It("Should start HTTPS server with provided SSL certificates", func(ctx SpecContext) {
 			tempDir := GinkgoT().TempDir()
@@ -1563,6 +1695,127 @@ func TestRenderEndpointsRenderError(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDetokenizeThroughRender(t *testing.T) {
+	const badRequest = `{"error":{"message":"bad ids","type":"BadRequestError","param":"tokens","code":400}}`
+	for _, tc := range []struct {
+		name, body  string
+		status      int
+		wantStatus  int
+		wantMessage string
+	}{
+		{"prompt is returned", `{"prompt":"<|im_start|>Hi"}`, http.StatusOK, http.StatusOK, ""},
+		{"400 is returned as a 400", badRequest, http.StatusBadRequest, http.StatusBadRequest, "bad ids"},
+		{"500 is a server error", `oops`, http.StatusInternalServerError, http.StatusInternalServerError, "Failed to detokenize"},
+		// a render service without /detokenize answers 404
+		{"404 is a server error", `{"detail":"Not Found"}`, http.StatusNotFound, http.StatusInternalServerError, "Failed to detokenize"},
+		{"an empty prompt is returned", `{"prompt":""}`, http.StatusOK, http.StatusOK, ""},
+		// vLLM's DetokenizeResponse requires a string prompt, so a 2xx reply without one is a render fault
+		{"a reply without prompt is a server error", `{}`, http.StatusOK, http.StatusInternalServerError, "Failed to detokenize"},
+		{"a null prompt is a server error", `{"prompt":null}`, http.StatusOK, http.StatusInternalServerError, "Failed to detokenize"},
+		{"a null reply is a server error", `null`, http.StatusOK, http.StatusInternalServerError, "Failed to detokenize"},
+		{"an error object with 200 is a server error", `{"error":{"message":"renderer failed"}}`, http.StatusOK,
+			http.StatusInternalServerError, "Failed to detokenize"},
+		{"a numeric prompt is a server error", `{"prompt":1}`, http.StatusOK, http.StatusInternalServerError, "Failed to detokenize"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			renderBodies := make(chan string, 4)
+			render := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/version" {
+					_, _ = w.Write([]byte(`{"version":"0.34.0"}`))
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				renderBodies <- r.URL.Path + " " + string(body)
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(render.Close)
+			sim, client := startDecisionTestServer(t, vllmEngine)
+			hft, err := tokenizer.NewHFTokenizer(context.Background(), klog.Background(), render.URL, common.TestModelName,
+				time.Second, time.Second)
+			g.Expect(err).NotTo(HaveOccurred())
+			sim.Context.Tokenizer = hft
+
+			resp, err := client.Post("http://localhost/detokenize", "application/json", strings.NewReader(`{"tokens":[5,6]}`))
+			g.Expect(err).NotTo(HaveOccurred())
+			defer func() { g.Expect(resp.Body.Close()).To(Succeed()) }()
+			body, err := io.ReadAll(resp.Body)
+			g.Expect(err).NotTo(HaveOccurred())
+			close(renderBodies)
+			var sent []string
+			for b := range renderBodies {
+				sent = append(sent, b)
+			}
+			g.Expect(sent).To(Equal([]string{`/detokenize {"model":"` + common.TestModelName + `","tokens":[5,6]}`}))
+			g.Expect(resp.StatusCode).To(Equal(tc.wantStatus), string(body))
+			if tc.wantStatus == http.StatusOK {
+				g.Expect(body).To(MatchJSON(tc.body))
+				return
+			}
+			g.Expect(string(body)).To(ContainSubstring(tc.wantMessage))
+			if tc.wantStatus == http.StatusBadRequest {
+				g.Expect(apiErrorFromBody(body).Param).To(HaveValue(Equal("tokens")))
+			}
+		})
+	}
+}
+
+// The default tokenizer (no --render-url) decodes the ids its own /tokenize returned.
+func TestDetokenizeSimpleTokenizer(t *testing.T) {
+	long := strings.Repeat("a", 1<<16)
+	for _, tc := range []struct {
+		name       string
+		prompt     string
+		tokens     func(tokenized []uint32) []uint32
+		wantStatus int
+		wantBody   string
+	}{
+		{"round-trips the tokens of a prompt", "Hello world", func(ids []uint32) []uint32 { return ids },
+			http.StatusOK, `{"prompt":"Hello world"}`},
+		{"renders an unknown id as a placeholder", "Hello world", func([]uint32) []uint32 { return []uint32{12345} },
+			http.StatusOK, `{"prompt":"<unk_12345>"}`},
+		{"decodes no ids to an empty prompt", "Hello world", func([]uint32) []uint32 { return []uint32{} },
+			http.StatusOK, `{"prompt":""}`},
+		// 300 repeats of one 64 KiB token would decode to over 16 MiB from a 3 KiB request
+		{"rejects a prompt that decodes past the size limit", long, func(ids []uint32) []uint32 {
+			return slices.Repeat(ids[:1], 300)
+		}, http.StatusBadRequest, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			_, client := startDecisionTestServer(t, vllmEngine)
+			post := func(path string, body any) (int, []byte) {
+				reqBody, err := json.Marshal(body)
+				g.Expect(err).NotTo(HaveOccurred())
+				resp, err := client.Post("http://localhost"+path, "application/json", bytes.NewReader(reqBody))
+				g.Expect(err).NotTo(HaveOccurred())
+				defer func() { g.Expect(resp.Body.Close()).To(Succeed()) }()
+				respBody, err := io.ReadAll(resp.Body)
+				g.Expect(err).NotTo(HaveOccurred())
+				return resp.StatusCode, respBody
+			}
+
+			status, body := post("/tokenize", map[string]any{"model": common.TestModelName, "prompt": tc.prompt})
+			g.Expect(status).To(Equal(http.StatusOK), string(body))
+			var tokenized api.TokenizeResponse
+			g.Expect(json.Unmarshal(body, &tokenized)).To(Succeed())
+			g.Expect(tokenized.Tokens).NotTo(BeEmpty())
+
+			status, body = post("/detokenize", map[string]any{"model": common.TestModelName, "tokens": tc.tokens(tokenized.Tokens)})
+			g.Expect(status).To(Equal(tc.wantStatus), string(body))
+			if tc.wantStatus == http.StatusOK {
+				g.Expect(string(body)).To(Equal(tc.wantBody))
+				return
+			}
+			apiErr := apiErrorFromBody(body)
+			g.Expect(apiErr.Code).To(Equal(http.StatusBadRequest))
+			g.Expect(apiErr.Message).To(ContainSubstring("exceeds"))
+			g.Expect(apiErr.Param).To(HaveValue(Equal("body.tokens")))
+		})
 	}
 }
 

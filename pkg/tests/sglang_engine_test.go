@@ -235,6 +235,7 @@ var _ = Describe("sglang engine", func() {
 		Entry("messages render", http.MethodPost, "/v1/messages/render"),
 		Entry("chat completions derender", http.MethodPost, "/v1/chat/completions/derender"),
 		Entry("completions derender", http.MethodPost, "/v1/completions/derender"),
+		Entry("detokenize", http.MethodPost, "/detokenize"),
 	)
 
 	It("Should serve the routes sglang has: /tokenize and /v1/messages/count_tokens", func() {

@@ -133,6 +133,26 @@ func (rc *renderClient) tokenize(payload []byte) ([]uint32, []string, error) {
 	return resp.Tokens, resp.TokenStrs, nil
 }
 
+// detokenize posts a /detokenize payload to the render service and returns its prompt.
+func (rc *renderClient) detokenize(payload []byte) (string, error) {
+	respBody, err := rc.postRaw("/detokenize", payload, rc.timeout)
+	if err != nil {
+		return "", err
+	}
+
+	// a pointer tells a missing or null prompt, which vLLM never sends, from an empty one
+	var resp struct {
+		Prompt *string `json:"prompt"`
+	}
+	if err := json.Unmarshal(respBody, &resp); err != nil {
+		return "", fmt.Errorf("unmarshal detokenize response: %w", err)
+	}
+	if resp.Prompt == nil {
+		return "", errors.New("detokenize response has no prompt")
+	}
+	return *resp.Prompt, nil
+}
+
 // version reads the render service's vLLM version from its /version endpoint.
 func (rc *renderClient) version() (string, error) {
 	reqCtx, cancel := context.WithTimeout(rc.ctx, rc.timeout)
