@@ -84,6 +84,9 @@ func (c *Communication) startHTTPServer(ctx context.Context, listener net.Listen
 	c.transport = transport
 
 	r := fasthttprouter.New()
+	// vLLM answers unmatched routes with FastAPI's default JSON body, not plain text
+	r.NotFound = fastAPIErrorHandler(fasthttp.StatusNotFound)
+	r.MethodNotAllowed = fastAPIErrorHandler(fasthttp.StatusMethodNotAllowed)
 
 	// support completion APIs
 	r.POST(chatCompletionsRoute, c.HandleChatCompletions)
@@ -825,6 +828,16 @@ func (c *Communication) sendError(ctx *fasthttp.RequestCtx, err *api.Error, isIn
 		ctx.SetContentType("application/json")
 		ctx.SetStatusCode(err.Code)
 		ctx.SetBody(data)
+	}
+}
+
+// fastAPIErrorHandler writes status with FastAPI's default {"detail":<status text>} body.
+func fastAPIErrorHandler(status int) fasthttp.RequestHandler {
+	body := fmt.Sprintf(`{"detail":%q}`, fasthttp.StatusMessage(status))
+	return func(ctx *fasthttp.RequestCtx) {
+		ctx.SetContentType("application/json")
+		ctx.SetStatusCode(status)
+		ctx.SetBodyString(body)
 	}
 }
 
