@@ -491,7 +491,8 @@ func (respBuilder *chatComplHTTPRespBuilder) createContentChunk(respCtx endpoint
 				api.CreateBaseResponseChoice(choiceIdx, respBuilder.finishReason(respCtx, finishReason)), api.Message{}))})
 
 	if len(role) > 0 {
-		chunk.Choices[0].Delta.Role = role
+		// Only the stream's opening chunk carries the role.
+		chunk.Choices[0].Delta.SetStreamRole(role)
 	}
 	if tool != nil {
 		chunk.Choices[0].Delta.ToolCalls = []api.ToolCall{*tool}
