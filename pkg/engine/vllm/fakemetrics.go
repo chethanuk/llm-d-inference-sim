@@ -19,6 +19,7 @@ package vllm
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/llm-d/llm-d-inference-sim/pkg/common"
@@ -159,7 +160,7 @@ func (f *VLLMFakeMetrics) Validate() error {
 			}
 			if _, ok := common.ValidFinishReasons[reason]; !ok {
 				return fmt.Errorf("invalid finish reason in request-success-total: "+
-					"%s (valid reasons: %v)", reason, common.RequiredFinishReasons)
+					"%s (valid reasons: %v)", reason, slices.Sorted(maps.Keys(common.ValidFinishReasons)))
 			}
 		}
 		addRequiredFinishReasons(f.RequestSuccessTotal)
@@ -211,7 +212,7 @@ func validateCacheCounts(cache string, hits, queries *int64) error {
 }
 
 func addRequiredFinishReasons(reasons map[string]int64) {
-	for _, reason := range common.RequiredFinishReasons {
+	for _, reason := range vllmFinishReasons {
 		if _, exists := reasons[reason]; !exists {
 			reasons[reason] = 0
 		}
