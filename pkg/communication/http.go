@@ -168,7 +168,7 @@ func (c *Communication) HandleTextCompletions(ctx *fasthttp.RequestCtx) {
 
 // HandleResponses http handler for /v1/responses
 func (c *Communication) HandleResponses(ctx *fasthttp.RequestCtx) {
-	c.handleHTTP(&endpoint.ResponsesRequest{}, &responsesHTTPRespBuilder{transport: c.transport}, ctx)
+	c.handleHTTP(&endpoint.ResponsesRequest{}, &responsesHTTPRespBuilder{transport: c.transport, maxModelLen: c.runtime.Config().MaxModelLen}, ctx)
 }
 
 // HandleMessages http handler for /v1/messages (Anthropic Messages API)

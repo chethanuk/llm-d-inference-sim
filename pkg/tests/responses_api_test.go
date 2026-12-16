@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/llm-d/llm-d-inference-sim/pkg/api"
@@ -36,6 +38,33 @@ import (
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/valyala/fasthttp"
 )
+
+// vllmResponsesRequest is the request body (minus model and input) sent to vLLM v0.34.0 with
+// Qwen/Qwen3-0.6B on GPU; testdata/vllm-v0.34.0-responses.json is the response body it returned.
+const vllmResponsesRequest = `,"temperature":0.3,"top_p":0.9,"max_output_tokens":16`
+
+var responsesSettingsKeys = []string{"temperature", "top_p", "background", "max_output_tokens", "service_tier", "truncation"}
+
+// responsesSettings returns the six settings fields of a Responses API response object as JSON.
+func responsesSettings(respObj map[string]any) []byte {
+	got := map[string]any{}
+	for _, key := range responsesSettingsKeys {
+		ExpectWithOffset(1, respObj).To(HaveKey(key))
+		got[key] = respObj[key]
+	}
+	out, err := json.Marshal(got)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	return out
+}
+
+// vllmResponsesSettings reads the six settings fields from the captured vLLM response.
+func vllmResponsesSettings() string {
+	body, err := os.ReadFile("testdata/vllm-v0.34.0-responses.json")
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	var respObj map[string]any
+	ExpectWithOffset(1, json.Unmarshal(body, &respObj)).To(Succeed())
+	return string(responsesSettings(respObj))
+}
 
 var _ = Describe("Simulator", forEachEngine(func() {
 
@@ -505,6 +534,152 @@ var _ = Describe("Simulator", forEachEngine(func() {
 			Entry(nil, true, 0),  // logprobs with no top alternatives
 			Entry(nil, false, 0), // Empty arrays on text events.
 		)
+
+		DescribeTable("responses echo sampling and request fields",
+			// want holds the six settings fields, "" meaning the captured vLLM response. Without
+			// max_output_tokens in want, the test expects max_model_len - input_tokens, which is what
+			// vLLM reports when the request omits it.
+			func(extraFields string, stream bool, want string) {
+				const maxModelLen = 512
+				ctx := context.TODO()
+				args := []string{"cmd", "--model", common.TestModelName, "--mode", common.ModeEcho,
+					engineFlag(common.FieldContextWindow), strconv.Itoa(maxModelLen)}
+				client, err := startServerWithArgs(ctx, args)
+				Expect(err).NotTo(HaveOccurred())
+
+				reqBody := fmt.Sprintf(`{"model":%q,"input":%q,"stream":%t%s}`,
+					common.TestModelName, testUserMessage, stream, extraFields)
+				httpResp, err := client.Post("http://localhost/v1/responses", "application/json", strings.NewReader(reqBody))
+				Expect(err).NotTo(HaveOccurred())
+				defer func() { Expect(httpResp.Body.Close()).To(Succeed()) }()
+				Expect(httpResp.StatusCode).To(Equal(http.StatusOK))
+
+				var respObj map[string]any
+				// every streamed lifecycle event (created, in_progress, completed) carries the settings
+				var envelopes []map[string]any
+				if stream {
+					reader := bufio.NewReader(httpResp.Body)
+					for {
+						line, err := reader.ReadString('\n')
+						if err == io.EOF {
+							break
+						}
+						Expect(err).NotTo(HaveOccurred())
+						data := strings.TrimSpace(strings.TrimPrefix(line, api.SSEDataPrefix))
+						if !strings.HasPrefix(line, api.SSEDataPrefix) || data == api.SSEDoneMarker {
+							continue
+						}
+						var event map[string]any
+						Expect(json.Unmarshal([]byte(data), &event)).To(Succeed())
+						if r, ok := event["response"].(map[string]any); ok {
+							envelopes = append(envelopes, r)
+						}
+						if event["type"] == api.ResponsesEventCompleted {
+							respObj, _ = event["response"].(map[string]any)
+						}
+					}
+					Expect(respObj).NotTo(BeNil(), "response.completed event must carry a response object")
+					Expect(envelopes).To(HaveLen(3), "created, in_progress and completed events")
+				} else {
+					body, err := io.ReadAll(httpResp.Body)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(json.Unmarshal(body, &respObj)).To(Succeed())
+				}
+
+				if want == "" {
+					want = vllmResponsesSettings()
+				}
+				got := map[string]any{}
+				Expect(json.Unmarshal(responsesSettings(respObj), &got)).To(Succeed())
+				if !strings.Contains(want, "max_output_tokens") {
+					usage, ok := respObj["usage"].(map[string]any)
+					Expect(ok).To(BeTrue(), "usage must be present")
+					inputTokens, ok := usage["input_tokens"].(float64)
+					Expect(ok).To(BeTrue(), "usage.input_tokens must be a number")
+					Expect(got["max_output_tokens"]).To(BeNumerically("==", maxModelLen-int(inputTokens)))
+					delete(got, "max_output_tokens")
+				}
+				gotJSON, err := json.Marshal(got)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(gotJSON).To(MatchJSON(want))
+				for _, envelope := range envelopes {
+					Expect(responsesSettings(envelope)).To(MatchJSON(responsesSettings(respObj)))
+				}
+			},
+			Entry("explicit values match vLLM", vllmResponsesRequest, false, ""),
+			Entry("streaming terminal event carries the captured vLLM values", vllmResponsesRequest, true, ""),
+			Entry("all six fields explicit are echoed",
+				`,"temperature":0.5,"top_p":0.8,"max_output_tokens":20,"background":true,"service_tier":"flex","truncation":"auto"`,
+				false, `{"temperature":0.5,"top_p":0.8,"background":true,"max_output_tokens":20,"service_tier":"flex","truncation":"auto"}`),
+			Entry("explicit zero temperature is echoed and makes top_p 1, as vLLM's greedy sampling does", `,"temperature":0,"top_p":0.5,"max_output_tokens":20`, false,
+				`{"temperature":0,"top_p":1,"background":false,"max_output_tokens":20,"service_tier":"auto","truncation":"disabled"}`),
+			Entry("temperature below 0.01 is raised to 0.01, as vLLM does", `,"temperature":0.005,"top_p":0.5,"max_output_tokens":20`, false,
+				`{"temperature":0.01,"top_p":0.5,"background":false,"max_output_tokens":20,"service_tier":"auto","truncation":"disabled"}`),
+			Entry("negative temperature, which vLLM rejects, is echoed without changing top_p", `,"temperature":-1,"top_p":0.5,"max_output_tokens":20`, false,
+				`{"temperature":-1,"top_p":0.5,"background":false,"max_output_tokens":20,"service_tier":"auto","truncation":"disabled"}`),
+			// vLLM caps max_output_tokens to the room left in the context window; it rejects a limit above max_model_len
+			Entry("max_output_tokens above the room left in the context window is capped", `,"max_output_tokens":512`, false,
+				`{"temperature":1,"top_p":1,"background":false,"service_tier":"auto","truncation":"disabled"}`),
+			Entry("max_output_tokens above max_model_len, which vLLM rejects, is capped", `,"max_output_tokens":513`, false,
+				`{"temperature":1,"top_p":1,"background":false,"service_tier":"auto","truncation":"disabled"}`),
+			// vLLM's built-in defaults; a vLLM server started with --generation-config auto (its default)
+			// reports the model's generation_config.json values instead, e.g. 0.6 and 0.95 for Qwen3.
+			Entry("omitted values use vLLM's built-in defaults", "", false,
+				`{"temperature":1,"top_p":1,"background":false,"service_tier":"auto","truncation":"disabled"}`),
+			Entry("streamed omitted values use vLLM's built-in defaults", "", true,
+				`{"temperature":1,"top_p":1,"background":false,"service_tier":"auto","truncation":"disabled"}`),
+			// vLLM's request schema only allows its listed values; the simulator uses the defaults instead
+			Entry("string and boolean sampling values are converted, as vLLM does",
+				`,"temperature":"0.3","top_p":true,"background":"yes","max_output_tokens":20`, false,
+				`{"temperature":0.3,"top_p":1,"background":true,"max_output_tokens":20,"service_tier":"auto","truncation":"disabled"}`),
+			// vLLM rejects a null service_tier
+			Entry("null values use the defaults",
+				`,"temperature":null,"top_p":null,"background":null,"max_output_tokens":20,"service_tier":null,"truncation":null`, false,
+				`{"temperature":1,"top_p":1,"background":false,"max_output_tokens":20,"service_tier":"auto","truncation":"disabled"}`),
+			Entry("empty service_tier and truncation use the defaults", `,"max_output_tokens":20,"service_tier":"","truncation":""`, false,
+				`{"temperature":1,"top_p":1,"background":false,"max_output_tokens":20,"service_tier":"auto","truncation":"disabled"}`),
+		)
+
+		// vLLM ends the captured stream with response.incomplete, carrying the same settings as response.created
+		It("streamed response.incomplete carries the settings", func() {
+			ctx := context.TODO()
+			args := []string{"cmd", "--model", common.TestModelName, "--mode", common.ModeEcho}
+			client, err := startServerWithArgs(ctx, args)
+			Expect(err).NotTo(HaveOccurred())
+
+			reqBody := fmt.Sprintf(`{"model":%q,"input":%q,"stream":true,"temperature":0.3,"top_p":0.9,"max_output_tokens":1}`,
+				common.TestModelName, testUserMessage)
+			httpResp, err := client.Post("http://localhost/v1/responses", "application/json", strings.NewReader(reqBody))
+			Expect(err).NotTo(HaveOccurred())
+			defer func() { Expect(httpResp.Body.Close()).To(Succeed()) }()
+			Expect(httpResp.StatusCode).To(Equal(http.StatusOK))
+
+			var types []any
+			var envelopes []map[string]any
+			reader := bufio.NewReader(httpResp.Body)
+			for {
+				line, err := reader.ReadString('\n')
+				if err == io.EOF {
+					break
+				}
+				Expect(err).NotTo(HaveOccurred())
+				data := strings.TrimSpace(strings.TrimPrefix(line, api.SSEDataPrefix))
+				if !strings.HasPrefix(line, api.SSEDataPrefix) || data == api.SSEDoneMarker {
+					continue
+				}
+				var event map[string]any
+				Expect(json.Unmarshal([]byte(data), &event)).To(Succeed())
+				if r, ok := event["response"].(map[string]any); ok {
+					types = append(types, event["type"])
+					envelopes = append(envelopes, r)
+				}
+			}
+			Expect(types).To(Equal([]any{api.ResponsesEventCreated, api.ResponsesEventInProgress, api.ResponsesEventIncomplete}))
+			for _, envelope := range envelopes {
+				Expect(responsesSettings(envelope)).To(MatchJSON(
+					`{"temperature":0.3,"top_p":0.9,"background":false,"max_output_tokens":1,"service_tier":"auto","truncation":"disabled"}`))
+			}
+		})
 	})
 
 	Context("responses API with multimodal content", func() {

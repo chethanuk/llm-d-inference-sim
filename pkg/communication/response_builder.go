@@ -690,6 +690,8 @@ func (respBuilder *generationGRPCRespBuilder) createLastChunk(respCtx endpoint.R
 type responsesHTTPRespBuilder struct {
 	baseRespBuilder
 	transport Transport
+	// maxModelLen is the context window, used to report max_output_tokens
+	maxModelLen int
 	// contains the accumulated text for the response,
 	// used to populate the final chunk and usage chunk
 	accumulated strings.Builder
@@ -749,13 +751,15 @@ func responsesUsage(usage *api.Usage) *api.ResponsesUsage {
 	return result
 }
 
-func newResponsesResponse(respCtx endpoint.ResponseContext, createdAt int64, output []api.OutputItem,
-	usage *api.ResponsesUsage, doRemoteDecode bool) *api.ResponsesResponse {
+func (respBuilder *responsesHTTPRespBuilder) newResponsesResponse(respCtx endpoint.ResponseContext, createdAt int64,
+	output []api.OutputItem, usage *api.ResponsesUsage, doRemoteDecode bool) *api.ResponsesResponse {
 	resp := api.CreateResponsesResponse(respCtx.DisplayModel(), respCtx.RequestID(), createdAt,
 		respCtx.Instructions(), output, usage, doRemoteDecode)
 	if reqCtx := respCtx.RequestContext(); reqCtx != nil {
 		if req, ok := reqCtx.Request().(*endpoint.ResponsesRequest); ok {
 			resp.SetToolSettings(&req.ResponsesRequest)
+			maxOutputTokens, _ := api.ResponseMaxLen(&req.ResponsesRequest, respBuilder.maxModelLen)
+			resp.SetRequestSettings(&req.ResponsesRequest, maxOutputTokens)
 		}
 	}
 	return resp
@@ -794,7 +798,7 @@ func (respBuilder *responsesHTTPRespBuilder) createResponse(respCtxPerChoice []e
 		}
 	}
 
-	resp := newResponsesResponse(respCtx, time.Now().Unix(), output, responsesUsage(usage), respCtx.DoRemoteDecode())
+	resp := respBuilder.newResponsesResponse(respCtx, time.Now().Unix(), output, responsesUsage(usage), respCtx.DoRemoteDecode())
 	resp.ECTransferParams = respCtx.ECTransferParams()
 	setIncompleteStatus(resp, respCtx.FinishReason())
 	return resp
@@ -861,7 +865,7 @@ func (respBuilder *responsesHTTPRespBuilder) createUsageChunk(respCtxPerChoice [
 		}
 	}
 
-	resp := newResponsesResponse(respCtx, respCtx.CreationTime(), output, responsesUsage(usage), respCtx.DoRemoteDecode())
+	resp := respBuilder.newResponsesResponse(respCtx, respCtx.CreationTime(), output, responsesUsage(usage), respCtx.DoRemoteDecode())
 	resp.ECTransferParams = respCtx.ECTransferParams()
 	setIncompleteStatus(resp, respCtx.FinishReason())
 	eventType := api.ResponsesEventCompleted
@@ -956,7 +960,7 @@ func (respBuilder *responsesHTTPRespBuilder) createToolChunk(tool *api.ToolCall)
 }
 
 func (respBuilder *responsesHTTPRespBuilder) createInitialChunk(respCtx endpoint.ResponseContext) sseChunk {
-	resp := newResponsesResponse(respCtx, respCtx.CreationTime(), nil, nil, false)
+	resp := respBuilder.newResponsesResponse(respCtx, respCtx.CreationTime(), nil, nil, false)
 	resp.Status = api.ResponsesStatusInProgress
 	created := api.ResponsesResponseEvent{Type: api.ResponsesEventCreated,
 		SequenceNumber: respBuilder.nextSequenceNumber(), Response: resp}

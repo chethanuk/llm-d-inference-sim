@@ -21,7 +21,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/openai/openai-go/v3/packages/param"
@@ -848,6 +850,12 @@ type ResponsesRequest struct {
 	// ToolChoice controls which (if any) tool is called by the model.
 	ToolChoice        ToolChoice `json:"tool_choice,omitzero"`
 	ParallelToolCalls *bool      `json:"parallel_tool_calls,omitempty"`
+	// Sampling and request settings the simulator does not act on but echoes in the response, as vLLM does.
+	Temperature *float64 `json:"temperature,omitempty"`
+	TopP        *float64 `json:"top_p,omitempty"`
+	Background  bool     `json:"background,omitempty"`
+	ServiceTier string   `json:"service_tier,omitempty"`
+	Truncation  string   `json:"truncation,omitempty"`
 
 	// Keep Responses-only wire metadata on this request, separate from the tools used for generation.
 	responseTools []responses.FunctionToolParam
@@ -1053,12 +1061,29 @@ func (req *ResponsesRequest) UnmarshalJSON(data []byte) error {
 		Tools              json.RawMessage `json:"tools,omitempty"`
 		ToolChoice         ToolChoice      `json:"tool_choice,omitzero"`
 		ParallelToolCalls  json.RawMessage `json:"parallel_tool_calls,omitempty"`
+		Temperature        json.RawMessage `json:"temperature,omitempty"`
+		TopP               json.RawMessage `json:"top_p,omitempty"`
+		Background         json.RawMessage `json:"background,omitempty"`
+		ServiceTier        string          `json:"service_tier,omitempty"`
+		Truncation         string          `json:"truncation,omitempty"`
 	}
 	var a alias
 	if err := json.Unmarshal(data, &a); err != nil {
 		return err
 	}
-	parallelToolCalls, err := unmarshalParallelToolCalls(a.ParallelToolCalls)
+	parallelToolCalls, err := unmarshalNullableBool(a.ParallelToolCalls, "parallel_tool_calls")
+	if err != nil {
+		return err
+	}
+	temperature, err := unmarshalNullableFloat(a.Temperature, "temperature")
+	if err != nil {
+		return err
+	}
+	topP, err := unmarshalNullableFloat(a.TopP, "top_p")
+	if err != nil {
+		return err
+	}
+	background, err := unmarshalNullableBool(a.Background, "background")
 	if err != nil {
 		return err
 	}
@@ -1071,6 +1096,11 @@ func (req *ResponsesRequest) UnmarshalJSON(data []byte) error {
 	req.TopLogprobs = a.TopLogprobs
 	req.ToolChoice = a.ToolChoice
 	req.ParallelToolCalls = parallelToolCalls
+	req.Temperature = temperature
+	req.TopP = topP
+	req.Background = background != nil && *background
+	req.ServiceTier = a.ServiceTier
+	req.Truncation = a.Truncation
 	req.Tools = nil
 	req.responseTools = nil
 	req.renderTools = nil
@@ -1121,8 +1151,37 @@ func (req *ResponsesRequest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// vLLM and SGLang use a nullable Pydantic bool for parallel_tool_calls.
-func unmarshalParallelToolCalls(data json.RawMessage) (*bool, error) {
+// unmarshalNullableFloat accepts the forms a lax Pydantic float accepts: numbers, numeric strings and booleans.
+func unmarshalNullableFloat(data json.RawMessage, field string) (*float64, error) {
+	if len(data) == 0 || string(data) == nullString {
+		return nil, nil
+	}
+
+	var value float64
+	if err := json.Unmarshal(data, &value); err == nil {
+		return &value, nil
+	}
+
+	var flag bool
+	var text string
+	if err := json.Unmarshal(data, &flag); err == nil {
+		if flag {
+			value = 1
+		}
+		return &value, nil
+	} else if err := json.Unmarshal(data, &text); err == nil {
+		// non-finite values cannot be encoded back into the JSON response
+		if parsed, err := strconv.ParseFloat(strings.TrimSpace(text), 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
+			return &parsed, nil
+		}
+	}
+
+	return nil, fmt.Errorf("%s must be a number", field)
+}
+
+// unmarshalNullableBool accepts the forms a lax Pydantic bool accepts, as vLLM and SGLang use for
+// parallel_tool_calls and background.
+func unmarshalNullableBool(data json.RawMessage, field string) (*bool, error) {
 	if len(data) == 0 || string(data) == nullString {
 		return nil, nil
 	}
@@ -1149,7 +1208,7 @@ func unmarshalParallelToolCalls(data json.RawMessage) (*bool, error) {
 		}
 	}
 
-	return nil, errors.New("parallel_tool_calls must be a boolean")
+	return nil, fmt.Errorf("%s must be a boolean", field)
 }
 
 // unmarshalInputItem dispatches a single Responses input array element by its type field.
