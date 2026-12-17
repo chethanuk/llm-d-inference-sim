@@ -1136,6 +1136,95 @@ var _ = Describe("Fake metrics", Ordered, withEngine(vllmEngine, func() {
 				tokenTestPhase{checkBuckets10_20, intPtr(999)}, tokenTestPhase{checkBuckets123, intPtr(888)}),
 		)
 	})
+
+	Context("fake NIXL failed transfers counter", func() {
+		// The literal name is the contract: llm-d-router's nixl-health-pd-decider
+		// reads exactly this series (extractor/metrics/factories.go).
+		const nixlFailedTransfers = "vllm:nixl_num_failed_transfers_total"
+		nixlLine := func(count float64) string {
+			return getCountMetricLine(common.TestModelName, nixlFailedTransfers, count)
+		}
+
+		It("Should not expose the counter unless fake metrics set it", func() {
+			ctx := context.TODO()
+			for _, args := range [][]string{
+				{"cmd", "--model", common.TestModelName, "--mode", common.ModeRandom},
+				{"cmd", "--model", common.TestModelName, "--mode", common.ModeRandom, "--fake-metrics", `{"running-requests":10}`},
+			} {
+				client, err := startServerWithArgs(ctx, args)
+				Expect(err).NotTo(HaveOccurred())
+				eventuallyMetrics(client, func(g Gomega, metricsData string) {
+					g.Expect(metricsData).To(ContainSubstring(vllm.VLLMReqRunningMetricName))
+				})
+				consistentlyMetrics(client, func(g Gomega, metricsData string) {
+					g.Expect(metricsData).NotTo(ContainSubstring(nixlFailedTransfers))
+				})
+			}
+		})
+
+		It("Should report the startup value and keep it across a served request", func() {
+			ctx := context.TODO()
+			args := []string{"cmd", "--model", common.TestModelName, "--mode", common.ModeRandom,
+				"--fake-metrics", `{"nixl-num-failed-transfers":3}`}
+			client, err := startServerWithArgs(ctx, args)
+			Expect(err).NotTo(HaveOccurred())
+
+			openaiclient, params := getOpenAIClientAndChatParams(client, common.TestModelName, testUserMessage, false)
+			_, err = openaiclient.Chat.Completions.New(ctx, params)
+			Expect(err).NotTo(HaveOccurred())
+
+			eventuallyThenConsistentlyMetrics(client, func(g Gomega, metricsData string) {
+				g.Expect(metricsData).To(ContainSubstring(nixlLine(3)))
+			})
+		})
+
+		It("Should follow each /admin/config update, so a test can step the counter", func() {
+			ctx := context.TODO()
+			args := []string{"cmd", "--model", common.TestModelName, "--mode", common.ModeRandom}
+			client, err := startServerWithArgs(ctx, args)
+			Expect(err).NotTo(HaveOccurred())
+
+			// 0 sets the baseline, 1 and 6 are increments a consumer sees as
+			// deltas, and 2 is a drop, which a consumer reads as an engine restart.
+			for _, value := range []int{0, 1, 6, 2} {
+				resp, err := postFakeMetricsUpdate(client, fmt.Sprintf(`{"nixl-num-failed-transfers":%d}`, value))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(resp.StatusCode).To(Equal(http.StatusOK))
+				Expect(resp.Body.Close()).To(Succeed())
+				eventuallyThenConsistentlyMetrics(client, func(g Gomega, metricsData string) {
+					g.Expect(metricsData).To(ContainSubstring(nixlLine(float64(value))))
+				})
+			}
+
+			// An update that leaves the field out keeps the value.
+			resp, err := postFakeMetricsUpdate(client, `{"running-requests":4}`)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.StatusCode).To(Equal(http.StatusOK))
+			Expect(resp.Body.Close()).To(Succeed())
+			eventuallyThenConsistentlyMetrics(client, func(g Gomega, metricsData string) {
+				g.Expect(metricsData).To(ContainSubstring(getCountMetricLine(common.TestModelName, vllm.VLLMReqRunningMetricName, 4)))
+				g.Expect(metricsData).To(ContainSubstring(nixlLine(2)))
+			})
+		})
+
+		It("Should reject a negative value at startup and over /admin/config", func() {
+			ctx := context.TODO()
+			_, err := startServerWithArgs(ctx, []string{"cmd", "--model", common.TestModelName, "--mode", common.ModeRandom,
+				"--fake-metrics", `{"nixl-num-failed-transfers":-1}`})
+			Expect(err).To(MatchError(ContainSubstring("fake metrics nixl-num-failed-transfers cannot be negative")))
+
+			client, err := startServerWithArgs(ctx, []string{"cmd", "--model", common.TestModelName, "--mode", common.ModeRandom,
+				"--fake-metrics", `{"nixl-num-failed-transfers":5}`})
+			Expect(err).NotTo(HaveOccurred())
+			resp, err := postFakeMetricsUpdate(client, `{"nixl-num-failed-transfers":-1}`)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.StatusCode).To(Equal(http.StatusBadRequest))
+			Expect(resp.Body.Close()).To(Succeed())
+			eventuallyThenConsistentlyMetrics(client, func(g Gomega, metricsData string) {
+				g.Expect(metricsData).To(ContainSubstring(nixlLine(5)))
+			})
+		})
+	})
 }))
 
 type checkBucketsFunc func(g Gomega, metricsData string, metricName string)

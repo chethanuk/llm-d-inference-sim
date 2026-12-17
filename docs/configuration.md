@@ -281,6 +281,7 @@ Command-line flag names are as listed below. In a YAML config file, these settin
     - `prompt-tokens-by-source` - number of prompt tokens per source for the `vllm:prompt_tokens_by_source_total` counter, key: source (`local_compute`, `local_cache_hit`, `external_kv_transfer`). A source left out is reported as 0.
     - `prompt-tokens-cached` - initial value for the `vllm:prompt_tokens_cached_total` counter (in tokens).
     - `num-preemptions` - initial value for the `vllm:num_preemptions_total` counter.
+    - `nixl-num-failed-transfers` - value for the `vllm:nixl_num_failed_transfers_total` counter, which llm-d-router's `nixl-health-pd-decider` reads. The counter is exported only when this is set, as vLLM exports it only with the NixlConnector. To make a consumer see failures, raise the value with `POST /admin/config`; a lower value looks like an engine restart.
     <br>
     **Example:**<br>
       --fake-metrics '{"running-requests":"oscillate:0:10:5s","waiting-requests":30,"kv-cache-usage":0.4,"loras":[{"running":"lora4,lora2","waiting":"lora3","timestamp":1257894567},{"running":"lora4,lora3","waiting":"","timestamp":1257894569}]}'

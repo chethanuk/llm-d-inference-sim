@@ -62,6 +62,7 @@ const (
 	VLLMPrefixCacheQueriesTotalMetricName = "vllm:prefix_cache_queries_total"
 
 	VLLMNumPreemptionsTotalMetricName       = "vllm:num_preemptions_total"
+	VLLMNixlNumFailedTransfersMetricName    = "vllm:nixl_num_failed_transfers_total"
 	VLLMPromptTokensBySourceTotalMetricName = "vllm:prompt_tokens_by_source_total"
 	VLLMPromptTokensCachedTotalMetricName   = "vllm:prompt_tokens_cached_total"
 )
@@ -171,6 +172,9 @@ type vllmMetricsAdapter struct {
 	numPreemptionsTotal       *prometheus.CounterVec
 	promptTokensBySourceTotal *prometheus.CounterVec
 	promptTokensCachedTotal   *prometheus.CounterVec
+	// nixlNumFailedTransfers is set only by fake metrics: the simulator does
+	// not transfer KV blocks.
+	nixlNumFailedTransfers *prometheus.CounterVec
 
 	// Channels: one per Prometheus metric family. Handlers push
 	// here; the updater goroutines below drain each and perform the actual
@@ -198,6 +202,7 @@ type vllmMetricsAdapter struct {
 	prefixCacheQueriesTotalChan common.Channel[metrics.CounterUpdate]
 	promptTokensCachedTotalChan common.Channel[metrics.CounterUpdate]
 	numPreemptionsTotalChan     common.Channel[metrics.CounterUpdate]
+	nixlNumFailedTransfersChan  common.Channel[metrics.CounterUpdate]
 
 	lorasChan                     common.Channel[loraUpdate]
 	requestSuccessTotalChan       common.Channel[requestSuccessCounterUpdate]
@@ -479,6 +484,7 @@ func (m *vllmMetricsAdapter) createPrometheusChannels(ctx context.Context) {
 	m.promptTokensBySourceTotalChan = common.NewChannel[promptTokensBySourceUpdate]("vllm", maxNumberOfRunningRequests, ctx.Done())
 	m.promptTokensCachedTotalChan = common.NewChannel[metrics.CounterUpdate]("vllm", maxNumberOfRunningRequests, ctx.Done())
 	m.numPreemptionsTotalChan = common.NewChannel[metrics.CounterUpdate]("vllm", maxNumberOfRunningRequests, ctx.Done())
+	m.nixlNumFailedTransfersChan = common.NewChannel[metrics.CounterUpdate]("vllm", maxNumberOfRunningRequests, ctx.Done())
 }
 
 func (m *vllmMetricsAdapter) startPrometheusChannels(ctx context.Context) {
@@ -506,6 +512,7 @@ func (m *vllmMetricsAdapter) startPrometheusChannels(ctx context.Context) {
 	go common.Subscribe(ctx, m.promptTokensBySourceTotalChan, m.updatePromptTokensBySourceTotal)
 	go common.Subscribe(ctx, m.promptTokensCachedTotalChan, m.updatePromptTokensCachedTotal)
 	go common.Subscribe(ctx, m.numPreemptionsTotalChan, m.updateNumPreemptionsTotal)
+	go common.Subscribe(ctx, m.nixlNumFailedTransfersChan, m.updateNixlNumFailedTransfers)
 }
 
 // -- Per-metric updaters --------------------------------------------------
@@ -618,6 +625,12 @@ func (m *vllmMetricsAdapter) updatePromptTokensCachedTotal(upd metrics.CounterUp
 func (m *vllmMetricsAdapter) updateNumPreemptionsTotal(upd metrics.CounterUpdate) {
 	if upd.Reset != nil {
 		m.resetCounter(m.numPreemptionsTotal, upd.Reset.Value)
+	}
+}
+
+func (m *vllmMetricsAdapter) updateNixlNumFailedTransfers(upd metrics.CounterUpdate) {
+	if upd.Reset != nil {
+		m.resetCounter(m.nixlNumFailedTransfers, upd.Reset.Value)
 	}
 }
 
@@ -886,6 +899,9 @@ func (m *vllmMetricsAdapter) buildMetrics() error {
 	if err := m.createAndRegisterNumPreemptionsTotalCounter(); err != nil {
 		return err
 	}
+	if err := m.createAndRegisterNixlNumFailedTransfersCounter(); err != nil {
+		return err
+	}
 	if err := m.createAndRegisterPromptTokensBySourceTotalCounter(); err != nil {
 		return err
 	}
@@ -1098,6 +1114,14 @@ func (m *vllmMetricsAdapter) createAndRegisterPrefixCacheQueriesTotalCounter() e
 	return m.register(m.prefixCacheQueriesTotal, "prometheus prefix_cache_queries_total counter register failed")
 }
 
+func (m *vllmMetricsAdapter) createAndRegisterNixlNumFailedTransfersCounter() error {
+	m.nixlNumFailedTransfers = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: VLLMNixlNumFailedTransfersMetricName,
+		Help: "Number of failed NIXL KV Cache transfers, including handshake and notification failures.",
+	}, modelLabel)
+	return m.register(m.nixlNumFailedTransfers, "prometheus nixl_num_failed_transfers counter register failed")
+}
+
 func (m *vllmMetricsAdapter) createAndRegisterNumPreemptionsTotalCounter() error {
 	m.numPreemptionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: VLLMNumPreemptionsTotalMetricName,
@@ -1273,6 +1297,9 @@ func (m *vllmMetricsAdapter) applyFakeMetrics(update *VLLMFakeMetrics) {
 	}
 	if update.NumPreemptions != nil {
 		common.WriteToChannel(m.numPreemptionsTotalChan, metrics.CounterUpdate{Reset: &metrics.CounterReset{Value: metrics.Int64ToFloat64(update.NumPreemptions)}}, m.logger)
+	}
+	if update.NixlNumFailedTransfers != nil {
+		common.WriteToChannel(m.nixlNumFailedTransfersChan, metrics.CounterUpdate{Reset: &metrics.CounterReset{Value: metrics.Int64ToFloat64(update.NixlNumFailedTransfers)}}, m.logger)
 	}
 
 	if update.RequestSuccessTotal != nil {

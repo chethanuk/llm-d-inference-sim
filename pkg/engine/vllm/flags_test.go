@@ -911,6 +911,12 @@ var _ = Describe("Simulator configuration", func() {
 			expectedError: "fake metrics num-preemptions cannot be negative",
 		},
 		{
+			name: "invalid fake metrics: negative nixl-num-failed-transfers",
+			args: []string{"cmd", "--fake-metrics", "{\"nixl-num-failed-transfers\":-1}",
+				"--config", "../../../manifests/vllm-config.yaml"},
+			expectedError: "fake metrics nixl-num-failed-transfers cannot be negative",
+		},
+		{
 			name: "invalid echo mode with dataset",
 			args: []string{"cmd", "--model", common.TestModelName, "--dataset-path", "my/path",
 				"--mode", "echo"},

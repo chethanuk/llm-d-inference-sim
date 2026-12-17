@@ -105,6 +105,10 @@ type VLLMFakeMetrics struct {
 	PromptTokensCached *int64 `yaml:"prompt-tokens-cached" json:"prompt-tokens-cached,omitempty"`
 	// NumPreemptions is the initial value for the preemptions counter
 	NumPreemptions *int64 `yaml:"num-preemptions" json:"num-preemptions,omitempty"`
+	// NixlNumFailedTransfers is the value for the NIXL failed transfers
+	// counter. vLLM exports that counter only with the NixlConnector, so the
+	// simulator exports it only when this is set.
+	NixlNumFailedTransfers *int64 `yaml:"nixl-num-failed-transfers" json:"nixl-num-failed-transfers,omitempty"`
 }
 
 // New returns a fresh, zero-valued *Config.
@@ -193,6 +197,9 @@ func (f *VLLMFakeMetrics) Validate() error {
 	}
 	if f.NumPreemptions != nil && *f.NumPreemptions < 0 {
 		return errors.New("fake metrics num-preemptions cannot be negative")
+	}
+	if f.NixlNumFailedTransfers != nil && *f.NixlNumFailedTransfers < 0 {
+		return errors.New("fake metrics nixl-num-failed-transfers cannot be negative")
 	}
 
 	return nil
