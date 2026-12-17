@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -140,6 +141,76 @@ var _ = Describe("tokenizer", func() {
 		output, err := st.Detokenize([]uint32{12345})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(output).To(Equal("<unk_12345>"))
+	})
+
+	DescribeTable("DetokenizePrompt with simple tokenizer",
+		func(ids func(*SimpleTokenizer) []uint32, expected string) {
+			st := NewSimpleTokenizer()
+			output, err := st.DetokenizePrompt(ids(st))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).To(Equal(expected))
+		},
+		Entry("decodes ids it produced", func(st *SimpleTokenizer) []uint32 {
+			tokens, _, err := st.RenderText(input)
+			Expect(err).NotTo(HaveOccurred())
+			return tokens
+		}, input),
+		Entry("renders an unknown id as a placeholder", func(*SimpleTokenizer) []uint32 { return []uint32{12345} }, "<unk_12345>"),
+		Entry("decodes no ids to an empty string", func(*SimpleTokenizer) []uint32 { return nil }, ""),
+	)
+
+	DescribeTable("DetokenizePrompt output limit",
+		func(repeats, limit int, unknownFirst, wantErr bool) {
+			st := NewSimpleTokenizer()
+			ids, _, err := st.RenderText("aaa")
+			Expect(err).NotTo(HaveOccurred())
+			ids = append(slices.Repeat(ids, repeats), 7)
+			want := strings.Repeat("aaa", repeats) + "<unk_7>"
+			if unknownFirst {
+				ids = append([]uint32{7}, ids[:repeats]...)
+				want = "<unk_7>" + strings.Repeat("aaa", repeats)
+			}
+			output, err := st.detokenize(ids, limit)
+			if wantErr {
+				Expect(err).To(MatchError(ErrDetokenizedTooLong))
+				Expect(output).To(BeEmpty())
+				return
+			}
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).To(Equal(want))
+		},
+		// "<unk_7>" is 7 bytes and counts toward the limit
+		Entry("decodes output exactly at the limit", 4, 4*3+7, false, false),
+		Entry("rejects output one byte over the limit", 4, 4*3+6, false, true),
+		Entry("decodes output at the limit when the unknown id comes first", 4, 4*3+7, true, false),
+		Entry("rejects output over the limit when the unknown id comes first", 4, 4*3+6, true, true),
+		Entry("does not limit Detokenize", 4, -1, false, false),
+	)
+
+	It("caps DetokenizePrompt output at 16 MiB but not Detokenize", func() {
+		// the documented limit, spelled out so a change to maxDetokenizedBytes fails here
+		const limit = 16 << 20
+		st := NewSimpleTokenizer()
+		long, _, err := st.RenderText(strings.Repeat("a", 1<<16))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(long).To(HaveLen(1))
+		one, _, err := st.RenderText("b")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(one).To(HaveLen(1))
+
+		atLimit := slices.Repeat(long, limit>>16)
+		output, err := st.DetokenizePrompt(atLimit)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(output).To(HaveLen(limit))
+
+		overLimit := append(atLimit, one...)
+		output, err = st.DetokenizePrompt(overLimit)
+		Expect(err).To(MatchError(ErrDetokenizedTooLong))
+		Expect(output).To(BeEmpty())
+
+		output, err = st.Detokenize(overLimit)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(output).To(HaveLen(limit + 1))
 	})
 
 	It("should evict the least recently encoded ids when the reverse map is full", func() {

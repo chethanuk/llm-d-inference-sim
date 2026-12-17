@@ -34,6 +34,7 @@ type recordingTokenizer struct {
 
 func (r *recordingTokenizer) RenderText(string) ([]uint32, []string, error) { return nil, nil, nil }
 func (r *recordingTokenizer) Detokenize([]uint32) (string, error)           { return "", nil }
+func (r *recordingTokenizer) DetokenizePrompt([]uint32) (string, error)     { return "", nil }
 func (r *recordingTokenizer) Tokenize(api.TokenizeRequest) ([]uint32, []string, error) {
 	return nil, nil, nil
 }

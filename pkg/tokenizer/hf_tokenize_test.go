@@ -68,6 +68,8 @@ var _ = Describe("HF tokenizer Tokenize", func() {
 			switch r.URL.Path {
 			case "/v1/completions/render":
 				_, _ = w.Write([]byte(`[{"token_ids":[5,6]}]`))
+			case "/detokenize":
+				_, _ = w.Write([]byte(`{"prompt":"<|im_start|>Hi"}`))
 			case "/v1/chat/completions/render":
 				_, _ = w.Write([]byte(`{"token_ids":[5,6,7]}`))
 			default:
@@ -150,6 +152,17 @@ var _ = Describe("HF tokenizer Tokenize", func() {
 			Expect(paths).To(Equal([]string{"/v1/chat/completions/render"}))
 			Expect(tokens).To(Equal([]uint32{5, 6, 7}))
 		})
+	})
+
+	// a /version failure must not route ids to derender, which drops special tokens
+	It("detokenizes through /detokenize without reading /version", func() {
+		versionStatus = http.StatusNotFound
+		text, err := hft.DetokenizePrompt([]uint32{5, 6})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(text).To(Equal("<|im_start|>Hi"))
+		Expect(paths).To(Equal([]string{"/detokenize"}))
+		Expect(received()).To(Equal(map[string]any{"model": "base-model", "tokens": []any{5.0, 6.0}}))
+		Expect(versionCalls).To(BeZero())
 	})
 
 	It("treats a render service whose /version answers 404 as older and does not read it again", func() {

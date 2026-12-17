@@ -20,9 +20,11 @@ import (
 	"container/list"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -51,6 +53,8 @@ type Tokenizer interface {
 	RenderMessages(messages []api.Message, tools api.RenderTools, mmPayload string) ([]uint32, []string, *api.RenderMMFeatures, error)
 	// Detokenize converts token IDs back to text
 	Detokenize(tokenIDs []uint32) (string, error)
+	// DetokenizePrompt converts token IDs back to text the way /detokenize does, keeping special tokens
+	DetokenizePrompt(tokenIDs []uint32) (string, error)
 	// Tokenize returns the token IDs and string tokens of a prompt or of messages, the way /tokenize does
 	Tokenize(req api.TokenizeRequest) ([]uint32, []string, error)
 }
@@ -62,6 +66,12 @@ type baseTokenizer struct {
 // reverseMapCapacity bounds the detokenization reverse map. At roughly a
 // hundred bytes per entry the map stays within tens of MB when full.
 const reverseMapCapacity = 1 << 18
+
+// maxDetokenizedBytes bounds the prompt DetokenizePrompt returns.
+const maxDetokenizedBytes = 16 << 20
+
+// ErrDetokenizedTooLong is returned when the decoded prompt would exceed maxDetokenizedBytes.
+var ErrDetokenizedTooLong = errors.New("detokenized prompt too long")
 
 type reverseMapEntry struct {
 	id  uint32
@@ -212,14 +222,40 @@ func tokenizeByRendering(t Tokenizer, req api.TokenizeRequest) ([]uint32, []stri
 // String tokens keep their trailing whitespace, so joining reconstructs the
 // original text. Ids this instance has not produced are rendered as "<unk_ID>".
 func (st *SimpleTokenizer) Detokenize(tokenIDs []uint32) (string, error) {
+	return st.detokenize(tokenIDs, -1)
+}
+
+// DetokenizePrompt is Detokenize with an output limit: the simulated tokenizer
+// has no special tokens, but repeated ids of a long cached string would let a
+// small /detokenize request build an unbounded prompt.
+func (st *SimpleTokenizer) DetokenizePrompt(tokenIDs []uint32) (string, error) {
+	return st.detokenize(tokenIDs, maxDetokenizedBytes)
+}
+
+// detokenize joins the strings of tokenIDs, failing with ErrDetokenizedTooLong
+// before the output would pass limit bytes. A negative limit means no limit.
+func (st *SimpleTokenizer) detokenize(tokenIDs []uint32, limit int) (string, error) {
 	var builder strings.Builder
 	st.mu.RLock()
 	defer st.mu.RUnlock()
+	// one reused buffer, so a long run of unknown ids does not allocate per id
+	unk := make([]byte, 0, len("<unk_4294967295>"))
 	for _, id := range tokenIDs {
-		if elem, ok := st.idToEntry[id]; ok {
-			builder.WriteString(elem.Value.(*reverseMapEntry).str)
+		elem, known := st.idToEntry[id]
+		var str string
+		if known {
+			str = elem.Value.(*reverseMapEntry).str
+			unk = unk[:0]
 		} else {
-			fmt.Fprintf(&builder, "<unk_%d>", id)
+			unk = append(strconv.AppendUint(append(unk[:0], "<unk_"...), uint64(id), 10), '>')
+		}
+		if limit >= 0 && builder.Len()+len(str)+len(unk) > limit {
+			return "", fmt.Errorf("%w: decoded prompt exceeds %d bytes", ErrDetokenizedTooLong, limit)
+		}
+		if known {
+			builder.WriteString(str)
+		} else {
+			builder.Write(unk)
 		}
 	}
 	return builder.String(), nil
