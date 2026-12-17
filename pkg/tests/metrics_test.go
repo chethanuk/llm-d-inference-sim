@@ -405,6 +405,116 @@ var _ = Describe("Simulator metrics", Ordered, withEngine(vllmEngine, func() {
 		}).WithTimeout(2 * time.Second).WithPolling(25 * time.Millisecond).Should(Succeed())
 	})
 
+	// As in vLLM, request_max_num_generation_tokens is observed once per prompt
+	// with the largest completion among its n choices.
+	DescribeTable("should observe request_max_num_generation_tokens once per prompt",
+		func(mode string, path string, body string, stream bool, n int, numPrompts int) {
+			client, err := startServerWithArgs(context.TODO(),
+				[]string{"cmd", "--model", common.TestModelName, "--mode", mode, "--seed", "7"})
+			Expect(err).NotTo(HaveOccurred())
+
+			// completion tokens of each choice, by choice index
+			lengths := map[int]int{}
+			if stream {
+				for _, chunk := range readTokenIDsStream(client, path, body) {
+					for _, c := range chunk.Choices {
+						if c.TokenIDs != nil {
+							lengths[c.Index] += len(*c.TokenIDs)
+						}
+					}
+				}
+			} else {
+				for _, c := range readTokenIDsResponse(client, path, body).Choices {
+					Expect(c.TokenIDs).NotTo(BeNil())
+					lengths[c.Index] = len(*c.TokenIDs)
+				}
+			}
+			Expect(lengths).To(HaveLen(n * numPrompts))
+			// choices of prompt p have indices p*n..p*n+n-1
+			maxPerPrompt := make([]int, numPrompts)
+			genTokens := 0
+			for i, l := range lengths {
+				maxPerPrompt[i/n] = max(maxPerPrompt[i/n], l)
+				genTokens += l
+			}
+			maxSum, maxUpTo5 := 0, 0
+			for _, m := range maxPerPrompt {
+				maxSum += m
+				if m <= 5 {
+					maxUpTo5++
+				}
+			}
+
+			line := func(metric string, value int) string {
+				return getCountMetricLine(common.TestModelName, metric, float64(value)) + "\n"
+			}
+			eventuallyThenConsistentlyMetrics(client, func(g Gomega, metricsData string) {
+				g.Expect(metricsData).To(ContainSubstring(line(vllm.VLLMGenerationTokensMetricName+"_count", n*numPrompts)))
+				g.Expect(metricsData).To(ContainSubstring(line(vllm.VLLMGenerationTokensMetricName+"_sum", genTokens)))
+				g.Expect(metricsData).To(ContainSubstring(line(vllm.VLLMMaxNumGenerationTokensMetricName+"_count", numPrompts)))
+				g.Expect(metricsData).To(ContainSubstring(line(vllm.VLLMMaxNumGenerationTokensMetricName+"_sum", maxSum)))
+				g.Expect(metricsData).To(ContainSubstring(getFloatBucketMetricLine(common.TestModelName,
+					vllm.VLLMMaxNumGenerationTokensMetricName, 5, maxUpTo5) + "\n"))
+			})
+		},
+		Entry("completions, n omitted", common.ModeRandom, "/v1/completions",
+			`{"model":"testmodel","prompt":"hello world","max_tokens":40,"return_token_ids":true}`, false, 1, 1),
+		Entry("completions, n=1", common.ModeRandom, "/v1/completions",
+			`{"model":"testmodel","prompt":"hello world","n":1,"max_tokens":40,"return_token_ids":true}`, false, 1, 1),
+		Entry("completions, n=3", common.ModeRandom, "/v1/completions",
+			`{"model":"testmodel","prompt":"hello world","n":3,"max_tokens":40,"return_token_ids":true}`, false, 3, 1),
+		Entry("streamed completions, n=3", common.ModeRandom, "/v1/completions",
+			`{"model":"testmodel","prompt":"hello world","n":3,"max_tokens":40,"return_token_ids":true,"stream":true}`, true, 3, 1),
+		Entry("completions with two prompts, n=3", common.ModeRandom, "/v1/completions",
+			`{"model":"testmodel","prompt":["hello world","good night"],"n":3,"max_tokens":40,"return_token_ids":true}`, false, 3, 2),
+		// prompts of 1 and 9 tokens: only the first prompt's maximum falls in le="5"
+		Entry("echo completions with two prompts of different lengths, n=2", common.ModeEcho, "/v1/completions",
+			`{"model":"testmodel","prompt":["hi","the quick brown fox jumps over the lazy dog"],"n":2,"max_tokens":40,"return_token_ids":true}`, false, 2, 2),
+		Entry("chat completions, n=3", common.ModeRandom, "/v1/chat/completions",
+			`{"model":"testmodel","messages":[{"role":"user","content":"hello world"}],"n":3,"max_tokens":40,"return_token_ids":true}`, false, 3, 1),
+	)
+
+	It("should not observe request_max_num_generation_tokens for an aborted request with n>1", func() {
+		client, err := startServerWithArgs(context.TODO(), []string{"cmd", "--model", common.TestModelName,
+			"--mode", common.ModeRandom, "--inter-token-latency", "50ms"})
+		Expect(err).NotTo(HaveOccurred())
+		maxCountPrefix := getCountMetricPrefix(common.TestModelName, vllm.VLLMMaxNumGenerationTokensMetricName+"_count")
+		runningPrefix := getCountMetricPrefix(common.TestModelName, vllm.VLLMReqRunningMetricName)
+
+		reqBody := `{"model":"testmodel","messages":[{"role":"user","content":"hello"}],"stream":true,"n":3,"max_tokens":200,"ignore_eos":true}`
+		resp, err := client.Post("http://localhost/v1/chat/completions", "application/json", strings.NewReader(reqBody))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resp.StatusCode).To(Equal(http.StatusOK))
+		_, err = bufio.NewReader(resp.Body).ReadString('\n')
+		Expect(err).NotTo(HaveOccurred())
+
+		// abort only once the choices are running
+		eventuallyMetrics(client, func(g Gomega, metricsData string) {
+			running := findFloatMetric(strings.Split(metricsData, "\n"), runningPrefix)
+			g.Expect(running).NotTo(BeNil())
+			g.Expect(*running).To(BeNumerically(">", 0))
+		})
+		Expect(resp.Body.Close()).To(Succeed())
+
+		eventuallyMetrics(client, func(g Gomega, metricsData string) {
+			g.Expect(metricsData).To(ContainSubstring(getCountMetricLine(common.TestModelName, vllm.VLLMReqRunningMetricName, 0) + "\n"))
+		})
+		consistentlyMetrics(client, func(g Gomega, metricsData string) {
+			maxCount := findFloatMetric(strings.Split(metricsData, "\n"), maxCountPrefix)
+			g.Expect(maxCount == nil || *maxCount == 0).To(BeTrue(), "aborted request was observed")
+		})
+
+		// a later independent request is observed with its own length only
+		readTokenIDsResponse(client, "/v1/completions",
+			`{"model":"testmodel","prompt":"hello","n":1,"max_tokens":5,"ignore_eos":true}`)
+		eventuallyThenConsistentlyMetrics(client, func(g Gomega, metricsData string) {
+			g.Expect(metricsData).To(ContainSubstring(getCountMetricLine(common.TestModelName,
+				vllm.VLLMMaxNumGenerationTokensMetricName+"_count", 1) + "\n"))
+			g.Expect(metricsData).To(ContainSubstring(getCountMetricLine(common.TestModelName,
+				vllm.VLLMMaxNumGenerationTokensMetricName+"_sum", 5) + "\n"))
+		})
+	})
+
 	DescribeTable("should send correct lora metrics",
 		func(stream bool) {
 			ctx := context.TODO()

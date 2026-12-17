@@ -69,6 +69,34 @@ type Simulator struct {
 	drainCancel context.CancelFunc
 }
 
+// groupedChoice is the request context of one choice of an n>1 prompt.
+type groupedChoice struct {
+	endpoint.RequestContext
+	group *choiceGroup
+}
+
+// choiceGroup collects the completion tokens of the n choices of one prompt, so
+// that, as in vLLM, request_max_num_generation_tokens is observed once per prompt.
+type choiceGroup struct {
+	mu     sync.Mutex
+	n      int
+	tokens []int
+}
+
+// record adds the completion tokens of a successful choice and returns the
+// tokens of all n choices once the last one is recorded, nil before that. A
+// choice that fails or is aborted is never recorded, so its group never
+// returns them.
+func (g *choiceGroup) record(tokens int) []int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.tokens = append(g.tokens, tokens)
+	if len(g.tokens) != g.n {
+		return nil
+	}
+	return g.tokens
+}
+
 // New creates a new Simulator instance with the given logger
 func New(logger logr.Logger) (*Simulator, error) {
 	toolsValidator, err := endpoint.NewToolsValidator()
@@ -419,8 +447,17 @@ func (s *Simulator) HandleRequest(ctx context.Context, req endpoint.Request) (nu
 	}
 	var wg sync.WaitGroup
 	wg.Add(len(subReqs))
+	// sub-requests are prompt-major: the n choices of a prompt are adjacent
+	n := req.GetN()
+	var group *choiceGroup
 	for i, subReq := range subReqs {
+		if n > 1 && len(subReqs)%n == 0 && i%n == 0 {
+			group = &choiceGroup{n: n}
+		}
 		reqCtx := subReq.BuildRequestContext(&s.Context, *respChan, i, wg.Done)
+		if group != nil {
+			reqCtx = &groupedChoice{RequestContext: reqCtx, group: group}
+		}
 		if err := common.WriteToChannelWithError(s.newRequests, reqCtx); err != nil {
 			s.Context.logger.Error(err, "failed to enqueue request")
 			err := api.NewError("Failed to enqueue request, "+err.Error(),

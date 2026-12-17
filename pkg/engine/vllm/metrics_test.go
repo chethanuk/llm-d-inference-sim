@@ -169,6 +169,30 @@ vllm:prompt_tokens_cached_total{model_name=%[1]q} 0
 			}).Should(Equal(1))
 		})
 
+		It("observes the maximum of the choices once, not the last choice", func() {
+			adapter, _ := newTestAdapter(newTestConfig())
+
+			adapter.OnRequestSucceeded(metrics.RequestSucceeded{
+				GenerationTokens:   4,
+				GenTokensPerChoice: []int{9, 2, 4},
+				FinishReason:       "stop",
+			})
+
+			Eventually(func(g Gomega) {
+				families, err := adapter.registry.Gather()
+				g.Expect(err).NotTo(HaveOccurred())
+				found := false
+				for _, family := range families {
+					if family.GetName() == VLLMMaxNumGenerationTokensMetricName && len(family.GetMetric()) == 1 {
+						found = true
+						g.Expect(family.GetMetric()[0].GetHistogram().GetSampleCount()).To(Equal(uint64(1)))
+						g.Expect(family.GetMetric()[0].GetHistogram().GetSampleSum()).To(Equal(float64(9)))
+					}
+				}
+				g.Expect(found).To(BeTrue())
+			}).Should(Succeed())
+		})
+
 		It("observes a zero time per output token for a single-token output", func() {
 			adapter, _ := newTestAdapter(newTestConfig())
 

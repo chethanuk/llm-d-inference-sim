@@ -144,6 +144,7 @@ var _ = Describe("HandleRequest enqueue failure", func() {
 
 	It("does not affect sibling choices that already made it into newRequests and are being processed", func() {
 		sim := newHandleRequestTestSim(context.Background(), 2)
+		bus := useUnreadMetricsBus(sim)
 
 		// One request, 3 choices, newRequests capacity 2: choices 0 and 1 fit,
 		// choice 2 overflows. Nothing drains newRequests concurrently here (no
@@ -184,6 +185,11 @@ var _ = Describe("HandleRequest enqueue failure", func() {
 		// (one ResponseEndOfTokens marker each), unaffected by their sibling's
 		// enqueue failure.
 		Expect(completedCount).To(Equal(2))
+		// The prompt's maximum is not observed, since one of its choices failed.
+		Expect(bus.RequestSucceeded.Channel).To(HaveLen(2))
+		for range 2 {
+			Expect((<-bus.RequestSucceeded.Channel).GenTokensPerChoice).To(BeNil())
+		}
 	})
 })
 
@@ -695,5 +701,53 @@ var _ = Describe("sleepUnlessDone", func() {
 		Entry("waits the full time when done is nil", 50*time.Millisecond, nil, true),
 		Entry("returns early once done is closed", 10*time.Second, closed, false),
 		Entry("stops a loop without latency once done is closed", time.Duration(0), closed, false),
+	)
+})
+
+var _ = Describe("HandleRequest with n > 1 cancelled after one choice succeeded", func() {
+	It("does not observe the prompt's maximum", func() {
+		sim := newHandleRequestTestSim(context.Background(), 3)
+		bus := useUnreadMetricsBus(sim)
+		ctx, cancel := context.WithCancel(context.Background())
+		DeferCleanup(cancel)
+		_, _, respChan, topErr, _ := sim.HandleRequest(ctx, newTextCompletionsRequestWithChoices("cancel", 3))
+		Expect(topErr).To(BeNil())
+
+		sim.processRequest(<-sim.newRequests.Channel)
+		cancel()
+		sim.processRequest(<-sim.newRequests.Channel)
+		sim.processRequest(<-sim.newRequests.Channel)
+
+		for range respChan.Channel {
+		}
+		Expect(respChan.Channel).To(BeClosed())
+		var ev metrics.RequestSucceeded
+		Expect(bus.RequestSucceeded.Channel).To(Receive(&ev))
+		Expect(ev.GenTokensPerChoice).To(BeNil())
+		Expect(bus.RequestSucceeded.Channel).To(BeEmpty())
+	})
+})
+
+var _ = Describe("choiceGroup", func() {
+	// fail marks a choice that ends without succeeding, so it is never recorded
+	const fail = -1
+
+	DescribeTable("returns the tokens of all n choices only once all of them succeed",
+		func(finished []int, want []int) {
+			group := &choiceGroup{n: len(finished)}
+			var got []int
+			for _, tokens := range finished {
+				if tokens == fail {
+					continue
+				}
+				Expect(got).To(BeNil(), "returned before the last choice was recorded")
+				got = group.record(tokens)
+			}
+			Expect(got).To(Equal(want))
+		},
+		Entry("all succeed, with unequal tokens", []int{9, 2, 4}, []int{9, 2, 4}),
+		Entry("first choice fails", []int{fail, 8, 40}, nil),
+		Entry("middle choice fails", []int{8, fail, 40}, nil),
+		Entry("last choice fails", []int{8, 40, fail}, nil),
 	)
 })

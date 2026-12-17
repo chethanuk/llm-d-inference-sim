@@ -126,6 +126,11 @@ func (s *Simulator) processRequest(reqCtx endpoint.RequestContext) {
 	if respCtx.FinishReason() != nil {
 		finishReason = *respCtx.FinishReason()
 	}
+	genTokens := respCtx.UsageData().CompletionTokens
+	perChoice := []int{genTokens}
+	if choice, ok := reqCtx.(*groupedChoice); ok {
+		perChoice = choice.group.record(genTokens)
+	}
 	responseMaxLen, _ := api.ResponseMaxLen(req, s.Context.Config().MaxModelLen)
 	maxTokens := int64(responseMaxLen)
 	common.WriteToChannel(s.Context.metricsBus.RequestSucceeded,
@@ -133,8 +138,8 @@ func (s *Simulator) processRequest(reqCtx endpoint.RequestContext) {
 			PromptTokens:       respCtx.UsageData().PromptTokens,
 			CachedPromptTokens: respCtx.NumberCachedPromptTokens(),
 			DoRemotePrefill:    respCtx.DoRemotePrefill(),
-			GenerationTokens:   respCtx.UsageData().CompletionTokens,
-			GenTokensPerChoice: []int{respCtx.UsageData().CompletionTokens},
+			GenerationTokens:   genTokens,
+			GenTokensPerChoice: perChoice,
 			MaxTokens:          &maxTokens,
 			FinishReason:       finishReason,
 			E2ELatency:         time.Since(reqCtx.StartProcessingTime()).Seconds(),

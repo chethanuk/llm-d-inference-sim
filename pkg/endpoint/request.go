@@ -39,11 +39,10 @@ type requestBuilder interface {
 	createResponseContext(reqCtx RequestContext, displayModel string, responseTokens *api.Tokenized,
 		finishReason *string, usageData *api.Usage, sendUsageData bool, logprobs *int,
 		toolCalls []api.ToolCall, mmEncoderOnlyMode bool, runtime Runtime) ResponseContext
-	// Split returns one or more processing-form Requests, each carrying a single
-	// prompt with a unique RequestID. For request types whose wire form is always
-	// a single prompt (chat, generation, responses, post-split text completions),
-	// the implementation is trivial: return the receiver wrapped in a one-element
-	// slice. Only TextCompletionsParsedRequest does real work here.
+	// Split returns processing requests in prompt order.
+	// For endpoints supporting n, each prompt contributes n adjacent
+	// choices, which can share a request ID. Decision requests split
+	// by question.
 	Split() []Request
 }
 
