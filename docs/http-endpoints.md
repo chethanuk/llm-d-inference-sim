@@ -382,6 +382,7 @@ Structure of requests/responses
             - type (`text`, `json_object`, `json_schema`)
         - include (array of strings, e.g. `["message.output_text.logprobs"]`)
         - top_logprobs
+        - temperature, top_p, background, service_tier, truncation (not applied, only echoed in the response)
         - kv_transfer_params
           - do_remote_decode
           - do_remote_prefill
@@ -400,6 +401,12 @@ Structure of requests/responses
         - parallel_tool_calls
         - tool_choice (both engine modes follow vLLM's response defaults of `none` with no tools and `auto` with tools. An explicit `allowed_tools` object is echoed in Responses format.)
         - tools (function tools in Responses format, or `[]`)
+        - temperature, top_p, background, service_tier, truncation (the request's values, or vLLM's built-in defaults `1`, `1`, `false`, `"auto"` and `"disabled"` when omitted or `null`. The SGLang engine mode returns these vLLM values. SGLang itself differs: its response has no `background` or `service_tier` field, and it echoes the request's `temperature` and `top_p`, which are `null` when omitted.)
+            - As in vLLM, a temperature above `0` and below `0.01` is reported as `0.01`, and a temperature of `0` reports top_p `1`. vLLM started with its default `--generation-config auto` instead uses the model's `generation_config.json` temperature and top_p for omitted or `null` values.
+            - As in vLLM, numeric strings and booleans are converted for `temperature` and `top_p` (e.g. `"0.3"` to `0.3`), and boolean strings and `0` or `1` for `background`. Other values are rejected with `400 Bad Request`, as are `"nan"` and `"inf"`, which vLLM also rejects. Hex strings such as `"0x1p-2"` are converted, which vLLM's request model rejects, and an underscore next to the decimal point or exponent (`"0._15"`, `"1e_5"`) is rejected, which vLLM converts.
+            - Out-of-range `temperature` and `top_p` values (except that a temperature of `0` still reports top_p `1`) and unknown `service_tier` or `truncation` strings are echoed, not rejected, and an empty string uses the default. vLLM's request model accepts only its listed values and also rejects a `null` `service_tier`. vLLM's response model does not allow a `null` `background` or `truncation`; the simulator uses the default.
+            - A `background` of `true` is echoed and the response is still returned when generation ends; vLLM rejects it with `400 Bad Request` when `store` is `false` or the server was not started with `VLLM_ENABLE_RESPONSES_API_STORE=1`; otherwise it returns a `queued` response to a non-streaming request.
+        - max_output_tokens (the request's `max_output_tokens` capped by the room left in the context window, or that room when the request sets none. The model's `generation_config.json` `max_new_tokens`, which vLLM uses when the request omits `max_output_tokens` (and as a cap on every request when started with a `--generation-config` path or `--override-generation-config`), is ignored. vLLM rejects a `max_output_tokens` above `max_model_len` with `400 Bad Request`; the simulator accepts it and reports the room left. SGLang echoes the request's `max_output_tokens`, `null` when omitted.)
         - output (array of output items, `[]` in the initial streaming events)
             - type (`message` or `function_call`)
             - id

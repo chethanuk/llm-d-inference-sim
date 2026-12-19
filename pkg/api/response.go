@@ -725,6 +725,10 @@ func CreateResponsesResponse(model string, requestID string, createdAt int64,
 		ParallelToolCalls: true,
 		ToolChoice:        (ToolChoice{}).responsesChoice(false),
 		Tools:             []responses.FunctionToolParam{},
+		Temperature:       1,
+		TopP:              1,
+		ServiceTier:       "auto",
+		Truncation:        "disabled",
 	}
 	if doRemoteDecode {
 		resp.KVParams = BuildPrefillKVTransferParams()
@@ -754,6 +758,39 @@ type ResponsesResponse struct {
 	ParallelToolCalls bool                                       `json:"parallel_tool_calls"`
 	ToolChoice        responses.ResponseNewParamsToolChoiceUnion `json:"tool_choice"`
 	Tools             []responses.FunctionToolParam              `json:"tools"`
+	Temperature       float64                                    `json:"temperature"`
+	TopP              float64                                    `json:"top_p"`
+	Background        bool                                       `json:"background"`
+	MaxOutputTokens   int                                        `json:"max_output_tokens"`
+	ServiceTier       string                                     `json:"service_tier"`
+	Truncation        string                                     `json:"truncation"`
+}
+
+// SetRequestSettings echoes the request's sampling settings, filling the
+// defaults vLLM uses for the ones the request omits. maxOutputTokens is the
+// response length limit the request runs with.
+func (r *ResponsesResponse) SetRequestSettings(req *ResponsesRequest, maxOutputTokens int) {
+	if req.Temperature != nil {
+		r.Temperature = *req.Temperature
+	}
+	if req.TopP != nil {
+		r.TopP = *req.TopP
+	}
+	// vLLM reports its SamplingParams: a temperature below 0.01 is raised to 0.01, and zero means greedy (top_p 1)
+	if r.Temperature > 0 && r.Temperature < 0.01 {
+		r.Temperature = 0.01
+	}
+	if r.Temperature == 0 {
+		r.TopP = 1
+	}
+	r.Background = req.Background
+	r.MaxOutputTokens = maxOutputTokens
+	if req.ServiceTier != "" {
+		r.ServiceTier = req.ServiceTier
+	}
+	if req.Truncation != "" {
+		r.Truncation = req.Truncation
+	}
 }
 
 // SetToolSettings renders the request's tool configuration in Responses API format.

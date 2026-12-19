@@ -40,6 +40,9 @@ import (
 	"github.com/llm-d/llm-d-inference-sim/pkg/tokenizer"
 )
 
+// testMaxModelLen is the context window the Responses builders report max_output_tokens against.
+const testMaxModelLen = 1024
+
 // stubEngine is the engine these tests wire into the simulator. The metrics
 // stub covers everything but the KV-event encoder, which pkg/metrics cannot
 // supply without importing pkg/kvcache and closing an import cycle.
@@ -565,7 +568,7 @@ var _ = Describe("sendStream responses events", func() {
 
 		c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
 		httpCtx := &fasthttp.RequestCtx{}
-		c.sendStream(httpCtx, *respChan, &responsesHTTPRespBuilder{}, 1, first, func() {})
+		c.sendStream(httpCtx, *respChan, &responsesHTTPRespBuilder{maxModelLen: testMaxModelLen}, 1, first, func() {})
 
 		out, err := io.ReadAll(httpCtx.Response.BodyStream())
 		Expect(err).NotTo(HaveOccurred())
@@ -642,7 +645,7 @@ func responsesDefaultToolSettings() OmegaMatcher {
 var _ = DescribeTable("Responses usage on the wire", func(usage api.Usage, cached int) {
 	ctx := &cachedPromptRespCtx{usage: usage}
 	contexts := []endpoint.ResponseContext{ctx}
-	builder := &responsesHTTPRespBuilder{}
+	builder := &responsesHTTPRespBuilder{maxModelLen: testMaxModelLen}
 	full := builder.createResponse(contexts, []api.Tokenized{{}}).(*api.ResponsesResponse)
 	chunk := builder.createUsageChunk(contexts).(*namedEventChunk)
 	terminal := chunk.data[0].(*api.ResponsesResponseEvent)
@@ -676,14 +679,14 @@ var _ = Describe("Responses response envelopes", func() {
 		c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
 		httpCtx := &fasthttp.RequestCtx{}
 		if !stream {
-			c.sendNonStream(httpCtx, *respChan, &responsesHTTPRespBuilder{transport: fakeTransport{}}, 1)
+			c.sendNonStream(httpCtx, *respChan, &responsesHTTPRespBuilder{transport: fakeTransport{}, maxModelLen: testMaxModelLen}, 1)
 			var resp map[string]any
 			Expect(json.Unmarshal(httpCtx.Response.Body(), &resp)).To(Succeed())
 			return "", resp, nil
 		}
 
 		first := <-respChan.Channel
-		c.sendStream(httpCtx, *respChan, &responsesHTTPRespBuilder{}, 1, first, func() {})
+		c.sendStream(httpCtx, *respChan, &responsesHTTPRespBuilder{maxModelLen: testMaxModelLen}, 1, first, func() {})
 		out, err := io.ReadAll(httpCtx.Response.BodyStream())
 		Expect(err).NotTo(HaveOccurred())
 		var lastType string
@@ -809,6 +812,28 @@ var _ = Describe("Responses response envelopes", func() {
 		Entry("fraction", `0.5`),
 		Entry("object", `{}`),
 		Entry("array", `[]`),
+	)
+
+	DescribeTable("rejects sampling values vLLM cannot convert",
+		func(field, value string) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			sim := newRunningSim(ctx)
+			c := &Communication{logger: klog.Background(), transport: fakeTransport{}, runtime: &sim.Context, processor: sim}
+			httpCtx := &fasthttp.RequestCtx{}
+			httpCtx.Request.SetRequestURI("/v1/responses")
+			httpCtx.Request.Header.SetContentType("application/json")
+			httpCtx.Request.SetBodyString(fmt.Sprintf(`{"model":%q,"input":"hello",%q:%s}`, common.TestModelName, field, value))
+			c.HandleResponses(httpCtx)
+			Expect(httpCtx.Response.StatusCode()).To(Equal(fasthttp.StatusBadRequest))
+			Expect(string(httpCtx.Response.Body())).To(ContainSubstring(field))
+		},
+		Entry("non-numeric temperature string", "temperature", `"abc"`),
+		Entry("empty top_p string", "top_p", `""`),
+		Entry("object temperature", "temperature", `{}`),
+		Entry("non-finite temperature, which JSON cannot encode", "temperature", `"nan"`),
+		Entry("background outside 0 and 1", "background", `2`),
+		Entry("unknown background string", "background", `"maybe"`),
 	)
 })
 
