@@ -40,3 +40,9 @@ type TokenizeResponse struct {
 	// TokenStrs are the token strings, set by an engine that supports return_token_strs
 	TokenStrs []string `json:"token_strs"`
 }
+
+// DetokenizeResponse is a response for detokenize request
+type DetokenizeResponse struct {
+	// Prompt is the text the token ids decode to
+	Prompt string `json:"prompt"`
+}

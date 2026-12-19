@@ -555,6 +555,145 @@ func expectMMPayloadOmitted(body []byte) {
 	Expect(raw.Features).To(HaveKeyWithValue("mm_metadata", json.RawMessage("null")))
 }
 
+// /detokenize is a vLLM route: sglang does not serve it, so these specs name no other engine.
+var _ = Describe("Server /detokenize", withEngine(vllmEngine, func() {
+	tokenized := func(prompt string) func(*http.Client) []int64 {
+		return func(client *http.Client) []int64 {
+			reqBody := fmt.Sprintf(`{"model":%q,"prompt":%q}`, common.QwenModelName, prompt)
+			resp, err := client.Post("http://localhost/tokenize", "application/json", strings.NewReader(reqBody))
+			Expect(err).NotTo(HaveOccurred())
+			defer func() {
+				Expect(resp.Body.Close()).To(Succeed())
+			}()
+			body, err := io.ReadAll(resp.Body)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.StatusCode).To(Equal(http.StatusOK), string(body))
+			var tokenizeResp api.TokenizeResponse
+			Expect(json.Unmarshal(body, &tokenizeResp)).To(Succeed())
+			Expect(tokenizeResp.Tokens).NotTo(BeEmpty())
+			ids := make([]int64, len(tokenizeResp.Tokens))
+			for i, t := range tokenizeResp.Tokens {
+				ids[i] = int64(t)
+			}
+			return ids
+		}
+	}
+	// int64 holds the negative and out-of-range ids on 32-bit targets too
+	fixed := func(tokens ...int64) func(*http.Client) []int64 {
+		return func(*http.Client) []int64 { return tokens }
+	}
+
+	// expected is the prompt on 200 and the error param otherwise; "" means param null
+	DescribeTable("/detokenize",
+		func(model string, tokens func(*http.Client) []int64, expectedStatus int, expectedType, expected string) {
+			args := []string{"cmd", "--model", common.QwenModelName, "--mode", common.ModeRandom}
+			client, err := startServerWithArgs(context.TODO(), args)
+			Expect(err).NotTo(HaveOccurred())
+
+			ids, err := json.Marshal(append([]int64{}, tokens(client)...))
+			Expect(err).NotTo(HaveOccurred())
+			reqBody := fmt.Sprintf(`{"model":%q,"tokens":%s}`, model, ids)
+			resp, err := client.Post("http://localhost/detokenize", "application/json", strings.NewReader(reqBody))
+			Expect(err).NotTo(HaveOccurred())
+			defer func() {
+				Expect(resp.Body.Close()).To(Succeed())
+			}()
+
+			body, err := io.ReadAll(resp.Body)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.StatusCode).To(Equal(expectedStatus), string(body))
+			Expect(resp.Header.Get("Content-Type")).To(HavePrefix("application/json"))
+
+			if expectedStatus != http.StatusOK {
+				expectDetokenizeError(Default, body, expectedStatus, expectedType, expected)
+				return
+			}
+			// the literal bytes vLLM sends: no \u003c escape for <
+			Expect(string(body)).To(Equal(`{"prompt":"` + expected + `"}`))
+		},
+		Entry("round-trips the tokens of a prompt",
+			common.QwenModelName, tokenized("Hello world"), http.StatusOK, "", "Hello world"),
+		// ids and prompt from vLLM v0.34.0 serving Qwen/Qwen3-0.6B; the suite's Qwen/Qwen2-VL-2B-Instruct
+		// render service decodes these ids to the same text
+		Entry("decodes the ids vLLM gives for Hello world",
+			common.QwenModelName, fixed(9707, 1879), http.StatusOK, "", "Hello world"),
+		// vLLM's /detokenize keeps special tokens, unlike derender
+		Entry("keeps special tokens",
+			common.QwenModelName, fixed(151644, 9707), http.StatusOK, "", "<|im_start|>Hello"),
+		Entry("detokenizes no tokens to an empty prompt",
+			common.QwenModelName, fixed(), http.StatusOK, "", ""),
+		Entry("rejects a negative token id",
+			common.QwenModelName, fixed(-1), http.StatusBadRequest, "BadRequestError", "body.tokens.0"),
+		Entry("rejects an id above the uint32 range",
+			common.QwenModelName, fixed(4294967296), http.StatusBadRequest, "BadRequestError", "body.tokens.0"),
+		// vLLM sends param "model" here; the simulator's shared model check sends param null
+		Entry("rejects an unknown model",
+			"unknown-model", fixed(9707), http.StatusNotFound, "NotFoundError", ""),
+	)
+
+	DescribeTable("/detokenize rejects a malformed body",
+		func(reqBody string, expectedParam string) {
+			args := []string{"cmd", "--model", common.QwenModelName, "--mode", common.ModeRandom}
+			client, err := startServerWithArgs(context.TODO(), args)
+			Expect(err).NotTo(HaveOccurred())
+
+			resp, err := client.Post("http://localhost/detokenize", "application/json", strings.NewReader(reqBody))
+			Expect(err).NotTo(HaveOccurred())
+			defer func() {
+				Expect(resp.Body.Close()).To(Succeed())
+			}()
+
+			body, err := io.ReadAll(resp.Body)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.StatusCode).To(Equal(http.StatusBadRequest), string(body))
+			Expect(resp.Header.Get("Content-Type")).To(HavePrefix("application/json"))
+			expectDetokenizeError(Default, body, http.StatusBadRequest, "BadRequestError", expectedParam)
+		},
+		Entry("missing tokens", `{}`, "body.tokens"),
+		Entry("null tokens", `{"tokens":null}`, "body.tokens"),
+		Entry("a null id", `{"tokens":[9707,null]}`, "body.tokens.1"),
+		Entry("tokens that are not an array", `{"tokens":"9707"}`, "body.tokens"),
+		Entry("a model that is not a string", `{"model":123,"tokens":[1]}`, "body.model"),
+		Entry("an id given as a string", `{"tokens":["9707"]}`, "body.tokens.0"),
+		Entry("a fractional id", `{"tokens":[1.5]}`, "body.tokens.0"),
+		// vLLM coerces 1.0 and true to 1
+		Entry("an integral float id", `{"tokens":[1.0]}`, "body.tokens.0"),
+		Entry("a boolean id", `{"tokens":[true]}`, "body.tokens.0"),
+		Entry("a negative id after a valid one", `{"tokens":[9707,-1]}`, "body.tokens.1"),
+		Entry("a fractional id after a valid one", `{"tokens":[9707,1.5]}`, "body.tokens.1"),
+		Entry("an out-of-range id after a valid one", `{"tokens":[9707,4294967296]}`, "body.tokens.1"),
+		// the first invalid id is reported, as vLLM does
+		Entry("a null id before a negative one", `{"tokens":[null,-1]}`, "body.tokens.0"),
+		Entry("a null id before a fractional one", `{"tokens":[9707,null,1.5]}`, "body.tokens.1"),
+		Entry("a negative id before a null one", `{"tokens":[-1,null]}`, "body.tokens.0"),
+		// keys match exactly, as in vLLM: Tokens is not tokens
+		Entry("tokens under another case", `{"Tokens":[9707]}`, "body.tokens"),
+		// no vLLM capture covers these four; "" means param null
+		Entry("an empty body", ``, ""),
+		Entry("a body that is not JSON", `not json`, ""),
+		Entry("a top-level array", `[]`, ""),
+		Entry("a top-level null", `null`, "body.tokens"),
+	)
+}))
+
+// expectDetokenizeError checks the nested error envelope against literal values.
+// param is compared as raw JSON, so null is told apart from a missing key; "" means null.
+func expectDetokenizeError(g Gomega, body []byte, code int, errType, param string) {
+	var envelope struct {
+		Error map[string]json.RawMessage `json:"error"`
+	}
+	g.Expect(json.Unmarshal(body, &envelope)).To(Succeed(), string(body))
+	wantParam := "null"
+	if param != "" {
+		wantParam = strconv.Quote(param)
+	}
+	g.Expect(envelope.Error).To(HaveKeyWithValue("type", json.RawMessage(strconv.Quote(errType))), string(body))
+	g.Expect(envelope.Error).To(HaveKeyWithValue("code", json.RawMessage(strconv.Itoa(code))), string(body))
+	g.Expect(envelope.Error).To(HaveKeyWithValue("param", json.RawMessage(wantParam)), string(body))
+	g.Expect(envelope.Error).To(HaveKey("message"), string(body))
+	g.Expect(string(envelope.Error["message"])).NotTo(Equal(`""`), string(body))
+}
+
 // The render and derender endpoints are vLLM's: sglang serves none of them, so these specs name no other engine.
 var _ = Describe("Server render endpoints", withEngine(vllmEngine, func() {
 	post := func(client *http.Client, endpoint, reqBody string) (int, []byte) {
@@ -1596,6 +1735,196 @@ func TestRenderEndpointsRenderError(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDetokenizeThroughRender(t *testing.T) {
+	const badRequest = `{"error":{"message":"bad ids","type":"BadRequestError","param":"tokens","code":400}}`
+	const fiveSix = `{"model":"` + common.TestModelName + `","tokens":[5,6]}`
+	const lora = `{"name":"lora1","path":"/path/to/lora1"}`
+	for _, tc := range []struct {
+		name string
+		// req defaults to {"tokens":[5,6]}
+		req        string
+		args       []string
+		status     int
+		body       string
+		wantStatus int
+		// wantBody is the 200 body; wantParam the 400 param ("" means null)
+		wantBody, wantParam string
+		// wantSent is the body forwarded to the render service; "" means no call
+		wantSent string
+	}{
+		{name: "prompt is returned", status: http.StatusOK, body: `{"prompt":"<|im_start|>Hi"}`,
+			wantStatus: http.StatusOK, wantBody: `{"prompt":"<|im_start|>Hi"}`, wantSent: fiveSix},
+		{name: "400 is returned as a 400", status: http.StatusBadRequest, body: badRequest,
+			wantStatus: http.StatusBadRequest, wantParam: "tokens", wantSent: fiveSix},
+		{name: "500 is a server error", status: http.StatusInternalServerError, body: `oops`,
+			wantStatus: http.StatusInternalServerError, wantSent: fiveSix},
+		// a render service without /detokenize answers 404
+		{name: "404 is a server error", status: http.StatusNotFound, body: `{"detail":"Not Found"}`,
+			wantStatus: http.StatusInternalServerError, wantSent: fiveSix},
+		{name: "an empty prompt is returned", status: http.StatusOK, body: `{"prompt":""}`,
+			wantStatus: http.StatusOK, wantBody: `{"prompt":""}`, wantSent: fiveSix},
+		// vLLM's DetokenizeResponse requires a string prompt, so a 2xx reply without one is a render fault
+		{name: "a reply without prompt is a server error", status: http.StatusOK, body: `{}`,
+			wantStatus: http.StatusInternalServerError, wantSent: fiveSix},
+		{name: "a null prompt is a server error", status: http.StatusOK, body: `{"prompt":null}`,
+			wantStatus: http.StatusInternalServerError, wantSent: fiveSix},
+		{name: "a null reply is a server error", status: http.StatusOK, body: `null`,
+			wantStatus: http.StatusInternalServerError, wantSent: fiveSix},
+		{name: "an error object with 200 is a server error", status: http.StatusOK, body: `{"error":{"message":"renderer failed"}}`,
+			wantStatus: http.StatusInternalServerError, wantSent: fiveSix},
+		{name: "a numeric prompt is a server error", status: http.StatusOK, body: `{"prompt":1}`,
+			wantStatus: http.StatusInternalServerError, wantSent: fiveSix},
+		{name: "a reply that is not JSON is a server error", status: http.StatusOK, body: `not json`,
+			wantStatus: http.StatusInternalServerError, wantSent: fiveSix},
+		{name: "a reply that is an array is a server error", status: http.StatusOK, body: `["Hi"]`,
+			wantStatus: http.StatusInternalServerError, wantSent: fiveSix},
+		// vLLM reads the exact key prompt, so another case is not the prompt
+		{name: "a prompt under another case is a server error", status: http.StatusOK, body: `{"Prompt":"fabricated"}`,
+			wantStatus: http.StatusInternalServerError, wantSent: fiveSix},
+		{name: "a null prompt next to another case is a server error", status: http.StatusOK,
+			body: `{"prompt":null,"PROMPT":"stale"}`, wantStatus: http.StatusInternalServerError, wantSent: fiveSix},
+		{name: "another case does not replace the prompt", status: http.StatusOK, body: `{"prompt":"correct","PROMPT":"wrong"}`,
+			wantStatus: http.StatusOK, wantBody: `{"prompt":"correct"}`, wantSent: fiveSix},
+		// request keys match exactly too: TOKENS and Model are unknown fields, not tokens and model
+		{name: "a request key in another case is ignored", req: `{"tokens":[5,6],"TOKENS":[],"Model":"unknown-model"}`,
+			status: http.StatusOK, body: `{"prompt":"Hi"}`, wantStatus: http.StatusOK, wantBody: `{"prompt":"Hi"}`, wantSent: fiveSix},
+		{name: "the uint32 bounds are forwarded unchanged", req: `{"tokens":[0,4294967295]}`, status: http.StatusOK,
+			body: `{"prompt":"Hi"}`, wantStatus: http.StatusOK, wantBody: `{"prompt":"Hi"}`,
+			wantSent: `{"model":"` + common.TestModelName + `","tokens":[0,4294967295]}`},
+		// an empty list never reaches the render service, which would fail here
+		{name: "an empty list is decoded without the render service", req: `{"tokens":[]}`,
+			status: http.StatusInternalServerError, body: `oops`, wantStatus: http.StatusOK, wantBody: `{"prompt":""}`},
+		{name: "the model is checked before the empty list shortcut", req: `{"model":"unknown-model","tokens":[]}`,
+			status: http.StatusInternalServerError, body: `oops`, wantStatus: http.StatusNotFound},
+		// a null or empty model means the served model, as on vLLM
+		{name: "a null model uses the served model", req: `{"model":null,"tokens":[5,6]}`, status: http.StatusOK,
+			body: `{"prompt":"Hi"}`, wantStatus: http.StatusOK, wantBody: `{"prompt":"Hi"}`, wantSent: fiveSix},
+		{name: "an empty model uses the served model", req: `{"model":"","tokens":[5,6]}`, status: http.StatusOK,
+			body: `{"prompt":"Hi"}`, wantStatus: http.StatusOK, wantBody: `{"prompt":"Hi"}`, wantSent: fiveSix},
+		{name: "a served model alias sends the base model", req: `{"model":"served-alias","tokens":[5,6]}`,
+			args: []string{"--served-model-name", "served-alias"}, status: http.StatusOK,
+			body: `{"prompt":"Hi"}`, wantStatus: http.StatusOK, wantBody: `{"prompt":"Hi"}`, wantSent: fiveSix},
+		// LoRA adapters share the base model's tokenizer
+		{name: "a LoRA adapter sends the base model", req: `{"model":"lora1","tokens":[5,6]}`, args: []string{"--lora-modules", lora},
+			status: http.StatusOK, body: `{"prompt":"Hi"}`, wantStatus: http.StatusOK, wantBody: `{"prompt":"Hi"}`, wantSent: fiveSix},
+		{name: "an unknown adapter is rejected", req: `{"model":"lora2","tokens":[5,6]}`, args: []string{"--lora-modules", lora},
+			status: http.StatusOK, body: `{"prompt":"Hi"}`, wantStatus: http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			type renderCall struct{ method, path, contentType, body string }
+			calls := make(chan renderCall, 4)
+			render := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/version" {
+					_, _ = w.Write([]byte(`{"version":"0.34.0"}`))
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				calls <- renderCall{r.Method, r.URL.Path, r.Header.Get("Content-Type"), string(body)}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(render.Close)
+			sim, client := startDecisionTestServer(t, vllmEngine, tc.args...)
+			hft, err := tokenizer.NewHFTokenizer(context.Background(), klog.Background(), render.URL, common.TestModelName,
+				time.Second, time.Second)
+			g.Expect(err).NotTo(HaveOccurred())
+			sim.Context.Tokenizer = hft
+
+			req := tc.req
+			if req == "" {
+				req = `{"tokens":[5,6]}`
+			}
+			resp, err := client.Post("http://localhost/detokenize", "application/json", strings.NewReader(req))
+			g.Expect(err).NotTo(HaveOccurred())
+			defer func() { g.Expect(resp.Body.Close()).To(Succeed()) }()
+			body, err := io.ReadAll(resp.Body)
+			g.Expect(err).NotTo(HaveOccurred())
+			close(calls)
+			var sent []renderCall
+			for c := range calls {
+				sent = append(sent, c)
+			}
+			if tc.wantSent == "" {
+				g.Expect(sent).To(BeEmpty())
+			} else {
+				g.Expect(sent).To(HaveLen(1))
+				g.Expect(sent[0].method).To(Equal(http.MethodPost))
+				g.Expect(sent[0].path).To(Equal("/detokenize"))
+				g.Expect(sent[0].contentType).To(HavePrefix("application/json"))
+				g.Expect(sent[0].body).To(MatchJSON(tc.wantSent))
+			}
+			g.Expect(resp.StatusCode).To(Equal(tc.wantStatus), string(body))
+			switch tc.wantStatus {
+			case http.StatusOK:
+				g.Expect(string(body)).To(Equal(tc.wantBody))
+			case http.StatusBadRequest:
+				expectDetokenizeError(g, body, tc.wantStatus, "BadRequestError", tc.wantParam)
+			case http.StatusNotFound:
+				expectDetokenizeError(g, body, tc.wantStatus, "NotFoundError", "")
+			default:
+				expectDetokenizeError(g, body, tc.wantStatus, "InternalServerError", "")
+				g.Expect(string(body)).To(ContainSubstring("Failed to detokenize"))
+			}
+		})
+	}
+}
+
+// The default tokenizer (no --render-url) decodes the ids its own /tokenize returned.
+func TestDetokenizeSimpleTokenizer(t *testing.T) {
+	long := strings.Repeat("a", 1<<16)
+	for _, tc := range []struct {
+		name       string
+		prompt     string
+		tokens     func(tokenized []uint32) []uint32
+		wantStatus int
+		wantBody   string
+	}{
+		{"round-trips the tokens of a prompt", "Hello world", func(ids []uint32) []uint32 { return ids },
+			http.StatusOK, `{"prompt":"Hello world"}`},
+		{"renders an unknown id as a placeholder", "Hello world", func([]uint32) []uint32 { return []uint32{12345} },
+			http.StatusOK, `{"prompt":"<unk_12345>"}`},
+		{"decodes no ids to an empty prompt", "Hello world", func([]uint32) []uint32 { return []uint32{} },
+			http.StatusOK, `{"prompt":""}`},
+		// 300 repeats of one 64 KiB token would decode to over 16 MiB from a 3 KiB request
+		{"rejects a prompt that decodes past the size limit", long, func(ids []uint32) []uint32 {
+			return slices.Repeat(ids[:1], 300)
+		}, http.StatusBadRequest, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			_, client := startDecisionTestServer(t, vllmEngine)
+			post := func(path string, body any) (int, []byte) {
+				reqBody, err := json.Marshal(body)
+				g.Expect(err).NotTo(HaveOccurred())
+				resp, err := client.Post("http://localhost"+path, "application/json", bytes.NewReader(reqBody))
+				g.Expect(err).NotTo(HaveOccurred())
+				defer func() { g.Expect(resp.Body.Close()).To(Succeed()) }()
+				respBody, err := io.ReadAll(resp.Body)
+				g.Expect(err).NotTo(HaveOccurred())
+				return resp.StatusCode, respBody
+			}
+
+			status, body := post("/tokenize", map[string]any{"model": common.TestModelName, "prompt": tc.prompt})
+			g.Expect(status).To(Equal(http.StatusOK), string(body))
+			var tokenized api.TokenizeResponse
+			g.Expect(json.Unmarshal(body, &tokenized)).To(Succeed())
+			g.Expect(tokenized.Tokens).NotTo(BeEmpty())
+
+			status, body = post("/detokenize", map[string]any{"model": common.TestModelName, "tokens": tc.tokens(tokenized.Tokens)})
+			g.Expect(status).To(Equal(tc.wantStatus), string(body))
+			if tc.wantStatus == http.StatusOK {
+				g.Expect(string(body)).To(Equal(tc.wantBody))
+				return
+			}
+			apiErr := apiErrorFromBody(body)
+			g.Expect(apiErr.Code).To(Equal(http.StatusBadRequest))
+			g.Expect(apiErr.Message).To(ContainSubstring("exceeds"))
+			g.Expect(apiErr.Param).To(HaveValue(Equal("body.tokens")))
+		})
 	}
 }
 

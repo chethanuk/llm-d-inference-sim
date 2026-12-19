@@ -666,7 +666,7 @@ For full details on the expected API behavior and specification, please refer to
 
 ### Render endpoints
 
-`/v1/completions/render`, `/v1/chat/completions/render`, `/v1/responses/render`, and `/v1/messages/render` mirror vLLM's `/render` behavior; they return the tokenized form of a request without running generation. They are useful for debugging tokenization, pre-computing prompt token counts, and exercising multimodal feature handling. The render and derender endpoints are served by the vLLM engine only; the SGLang engine does not have them. `/v1/messages/count_tokens` is served by both.
+`/v1/completions/render`, `/v1/chat/completions/render`, `/v1/responses/render`, and `/v1/messages/render` mirror vLLM's `/render` behavior; they return the tokenized form of a request without running generation. They are useful for debugging tokenization, pre-computing prompt token counts, and exercising multimodal feature handling. The render and derender endpoints, like `/detokenize`, are served by the vLLM engine only; the simulator's SGLang engine does not serve them. `/v1/messages/count_tokens` is served by both.
 
 On the chat, completions and responses render endpoints, a missing or empty `model` means the served model. `/v1/messages/render` and `/v1/messages/count_tokens` require a model, as `/v1/messages` does.
 

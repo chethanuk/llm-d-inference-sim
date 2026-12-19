@@ -40,6 +40,7 @@ import (
 	"github.com/llm-d/llm-d-inference-sim/pkg/common"
 	"github.com/llm-d/llm-d-inference-sim/pkg/common/logging"
 	"github.com/llm-d/llm-d-inference-sim/pkg/endpoint"
+	"github.com/llm-d/llm-d-inference-sim/pkg/tokenizer"
 )
 
 const (
@@ -958,6 +959,99 @@ func (c *Communication) HandleTokenize(ctx *fasthttp.RequestCtx) {
 	ctx.Response.Header.SetContentType("application/json")
 	ctx.Response.Header.SetStatusCode(fasthttp.StatusOK)
 	ctx.Response.SetBody(data)
+}
+
+// HandleDetokenize http handler for /detokenize
+func (c *Communication) HandleDetokenize(ctx *fasthttp.RequestCtx) {
+	c.logger.V(logging.TRACE).Info("Detokenize request received")
+	// vLLM names the rejected field as param, e.g. body.tokens.0
+	sendBadRequest := func(message string, field string) {
+		param := "body." + field
+		errToSend := api.NewError(message, fasthttp.StatusBadRequest, &param)
+		c.sendError(ctx, &errToSend, false)
+	}
+	const parseFailed = "Failed to read and parse detokenize request body, "
+	// a map matches keys exactly, as vLLM does, where a struct would also take "Tokens"
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(ctx.Request.Body(), &fields); err != nil {
+		errToSend := api.NewError(parseFailed+err.Error(), fasthttp.StatusBadRequest, nil)
+		c.sendError(ctx, &errToSend, false)
+		return
+	}
+	var model string
+	if raw, ok := fields["model"]; ok {
+		if err := json.Unmarshal(raw, &model); err != nil {
+			sendBadRequest(parseFailed+err.Error(), "model")
+			return
+		}
+	}
+	var items []json.RawMessage
+	if raw, ok := fields["tokens"]; ok {
+		if err := json.Unmarshal(raw, &items); err != nil {
+			sendBadRequest(parseFailed+err.Error(), "tokens")
+			return
+		}
+	}
+	if items == nil {
+		sendBadRequest("tokens is required", "tokens")
+		return
+	}
+	// ids are checked in order so the first invalid index is reported, as on vLLM;
+	// token ids are unsigned, so a negative id fails here, as vLLM rejects ids below 0
+	ids := make([]uint32, len(items))
+	for i, item := range items {
+		var id *uint32
+		if err := json.Unmarshal(item, &id); err != nil {
+			sendBadRequest(parseFailed+err.Error(), fmt.Sprintf("tokens.%d", i))
+			return
+		}
+		if id == nil {
+			sendBadRequest(fmt.Sprintf("token id at index %d is null", i), fmt.Sprintf("tokens.%d", i))
+			return
+		}
+		ids[i] = *id
+	}
+	// an empty model means the served model, matching vLLM
+	if model != "" {
+		if err := c.runtime.ValidateModel(model); err != nil {
+			c.sendError(ctx, err, false)
+			return
+		}
+	}
+
+	// no ids decode to an empty prompt, as on vLLM, so skip the tokenizer call
+	var prompt string
+	var err error
+	if len(ids) > 0 {
+		prompt, err = c.runtime.GetTokenizer().DetokenizePrompt(ids)
+	}
+	if err != nil {
+		if errors.Is(err, tokenizer.ErrDetokenizedTooLong) {
+			sendBadRequest(err.Error(), "tokens")
+			return
+		}
+		if badRequest := endpoint.RenderBadRequest(err); badRequest != nil {
+			c.sendError(ctx, badRequest, false)
+			return
+		}
+		c.logger.Error(err, "failed to detokenize")
+		errToSend := api.NewError("Failed to detokenize, "+err.Error(), fasthttp.StatusInternalServerError, nil)
+		c.sendError(ctx, &errToSend, false)
+		return
+	}
+
+	// vLLM writes <, > and & as is, so <|im_start|> is not escaped to \u003c|im_start|\u003e
+	var data bytes.Buffer
+	enc := json.NewEncoder(&data)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(api.DetokenizeResponse{Prompt: prompt}); err != nil {
+		errToSend := api.NewError("Response body creation failed, "+err.Error(), fasthttp.StatusInternalServerError, nil)
+		c.sendError(ctx, &errToSend, false)
+		return
+	}
+	ctx.Response.Header.SetContentType("application/json")
+	ctx.Response.Header.SetStatusCode(fasthttp.StatusOK)
+	ctx.Response.SetBody(bytes.TrimSuffix(data.Bytes(), []byte("\n")))
 }
 
 func (c *Communication) HandleLoadLora(ctx *fasthttp.RequestCtx) {
