@@ -100,6 +100,17 @@ var _ = Describe("Configuration", func() {
 		Entry("otlp-traces-endpoint", "otlp-traces-endpoint: http://otel-collector:4317\n", "otlp-traces-endpoint"),
 	)
 
+	DescribeTable("should reject an unknown key inside the fake-metrics block",
+		func(body, expectedKey string) {
+			_, err := createSimConfig([]string{"cmd", "--model", common.TestModelName,
+				"--config", writeConfig(body)})
+			Expect(err).To(MatchError(HaveSuffix("configuration key(s): " + expectedKey)))
+		},
+		Entry("directly in the block", "fake-metrics:\n  waiting-requests: 5\n", "fake-metrics.waiting-requests"),
+		Entry("in a metric split by streaming", "fake-metrics:\n  num-requests-total:\n    streming: 5\n",
+			"fake-metrics.num-requests-total.streming"),
+	)
+
 	// The same settings on the command line, for the symmetry the report above is
 	// there to keep: neither channel may quietly apply them.
 	DescribeTable("should reject an unsupported flag",

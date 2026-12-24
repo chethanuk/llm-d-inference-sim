@@ -789,6 +789,41 @@ func parseArgs(args []string) (*Configuration, error) {
 	return ParseCommandParamsAndLoadConfig(NoopEngine{})
 }
 
+var _ = Describe("unknown keys in a nested YAML block", func() {
+	DescribeTable("are rejected by name",
+		func(body string, expectedKeys string) {
+			_, err := parseArgs([]string{"cmd", "--config", writeConfig("model: test-model\n" + body)})
+			Expect(err).To(MatchError(HaveSuffix("configuration key(s): " + expectedKeys)))
+		},
+		Entry("latencies", "latencies:\n  time-to-first-tokn: 1s\n", "latencies.time-to-first-tokn"),
+		Entry("tool-calls", "tool-calls:\n  no-such-key: 1\n", "tool-calls.no-such-key"),
+		Entry("dataset", "dataset:\n  no-such-key: 1\n", "dataset.no-such-key"),
+		Entry("ssl", "ssl:\n  no-such-key: 1\n", "ssl.no-such-key"),
+		Entry("beside a known key", "ssl:\n  self-signed-certs: true\n  no-such-key: 1\n", "ssl.no-such-key"),
+		Entry("a key that is not a string", "ssl:\n  1: x\n", "ssl.1"),
+		Entry("several, sorted, with a top-level one", "ssl:\n  b: 1\n  a: 1\nprot: 1\n", "prot, ssl.a, ssl.b"),
+		Entry("a missing space after the colon", "dataset: {dataset-url:https://host/data}\n", "dataset.<not a plain key>"),
+		Entry("a comma inside a URL", "dataset: {dataset-url: https://user:a,b@host/data}\n", "dataset.<not a plain key>"),
+		Entry("a URL as a key with a value", "dataset: {\"https://user:pass@host/data\": 1}\n", "dataset.<not a plain key>"),
+		Entry("a typo with no value", "dataset:\n  no-such-key:\n", "dataset.no-such-key"),
+		Entry("a key with a colon in it", "dataset:\n  vllm:no-such-key: 1\n", "dataset.vllm:no-such-key"),
+	)
+
+	DescribeTable("are not dropped when a legacy flat key is also set",
+		func(block string) {
+			_, err := parseArgs([]string{"cmd", "--config", writeConfig("model: test-model\nself-signed-certs: true\n" + block)})
+			Expect(err).To(MatchError(ContainSubstring("ssl settings mix the legacy flat layout")))
+		},
+		Entry("in a block with a key that is not a string", "ssl:\n  1: x\n  no-such-key: 1\n"),
+		Entry("in a block that is not a map", "ssl: no-such-key\n"),
+	)
+
+	It("does not reject an empty block", func() {
+		_, err := parseArgs([]string{"cmd", "--config", writeConfig("model: test-model\nlatencies:\n  # commented out\n")})
+		Expect(err).NotTo(HaveOccurred())
+	})
+})
+
 var _ = Describe("positional arguments", func() {
 	AfterEach(func() {
 		Expect(os.Unsetenv(ModelEnv)).To(Succeed())

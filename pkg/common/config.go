@@ -23,6 +23,7 @@ import (
 	"maps"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -667,7 +668,7 @@ func (c *Configuration) load(configFile string) (map[string]any, error) {
 // so an engine can apply the same folding to its own engine-specific groups
 // (e.g. lora) from the raw YAML tree returned by load().
 func FoldLegacyKeys(raw map[string]any, nestedKey string, flatKeys []string) error {
-	nested, _ := raw[nestedKey].(map[string]any)
+	nested, isMap := raw[nestedKey].(map[string]any)
 
 	var setFlatKeys []string
 	for _, key := range flatKeys {
@@ -675,7 +676,10 @@ func FoldLegacyKeys(raw map[string]any, nestedKey string, flatKeys []string) err
 			setFlatKeys = append(setFlatKeys, key)
 		}
 	}
-	if len(setFlatKeys) > 0 && len(nested) > 0 {
+	// A scalar, or a map with a non-string key, is not a map[string]any either;
+	// folding over it would drop it without an error.
+	present := len(nested) > 0 || (raw[nestedKey] != nil && !isMap)
+	if len(setFlatKeys) > 0 && present {
 		return fmt.Errorf("%s settings mix the legacy flat layout (%s) with the nested %s block; use only one",
 			nestedKey, strings.Join(setFlatKeys, ", "), nestedKey)
 	}
@@ -696,11 +700,15 @@ func FoldLegacyKeys(raw map[string]any, nestedKey string, flatKeys []string) err
 // UnmarshalYAMLKey re-marshals raw[key] back to YAML and unmarshals it into
 // out, using out's own yaml tags. This lets an engine parse a nested block
 // of the raw YAML tree returned by load() with its own wire format, without
-// common needing to know that engine's tags. A no-op if key is absent.
+// common needing to know that engine's tags. A key inside the block that out
+// has no field for is an error. A no-op if key is absent.
 func UnmarshalYAMLKey(raw map[string]any, key string, out any) error {
 	v, ok := raw[key]
 	if !ok {
 		return nil
+	}
+	if unknown := unknownYAMLKeys(v, reflect.TypeOf(out), key+"."); len(unknown) > 0 {
+		return fmt.Errorf("unrecognized configuration key(s): %s", strings.Join(unknown, ", "))
 	}
 	data, err := yaml.Marshal(v)
 	if err != nil {
@@ -712,26 +720,60 @@ func UnmarshalYAMLKey(raw map[string]any, key string, out any) error {
 	return nil
 }
 
-// rejectUnknownYAMLKeys reports the top-level keys of raw that nothing claimed.
-// load() folds this package's legacy flat layouts into their nested blocks and
-// the active engine's BindFlags deletes the groups it unmarshals, so a key
-// still present here belongs to neither: it is either a typo, or a setting of
-// a feature the chosen engine does not implement. Reporting it beats loading
-// it as a silent no-op, which is what the non-strict unmarshal in load() would
-// otherwise do.
+// rejectUnknownYAMLKeys reports the keys of raw that nothing claimed, at the top
+// level or inside a block common to all engines (e.g. latencies). load() folds
+// this package's legacy flat layouts into their nested blocks and the active
+// engine's BindFlags deletes the groups it unmarshals, so a key still present
+// here belongs to neither: it is either a typo, or a setting of a feature the
+// chosen engine does not implement. Reporting it beats loading it as a silent
+// no-op, which is what the non-strict unmarshal in load() would otherwise do.
 func rejectUnknownYAMLKeys(raw map[string]any, engineName string) error {
-	unknown := make([]string, 0, len(raw))
-	for key := range raw {
-		if !configYAMLKeySet[key] {
-			unknown = append(unknown, key)
-		}
-	}
+	// The engine-owned groups are tagged yaml:"-" in Configuration, so they count
+	// as unknown by construction; the engine claims them by consuming them.
+	unknown := unknownYAMLKeys(raw, reflect.TypeOf(Configuration{}), "")
 	if len(unknown) == 0 {
 		return nil
 	}
-	sort.Strings(unknown)
 	return fmt.Errorf("the '%s' engine does not recognize the following configuration key(s): %s",
 		engineName, strings.Join(unknown, ", "))
+}
+
+var plainYAMLKey = regexp.MustCompile(`^[\w.:-]+$`)
+
+// unknownYAMLKeys returns, sorted and prefixed with prefix, the keys of block
+// that t or a struct nested in t has no yaml tag for. A block that is not a map,
+// or a t that is not a struct, has none.
+func unknownYAMLKeys(block any, t reflect.Type, prefix string) []string {
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	// Reflection, since a map with a non-string key decodes to map[any]any.
+	m := reflect.ValueOf(block)
+	if m.Kind() != reflect.Map || t.Kind() != reflect.Struct {
+		return nil
+	}
+	fields := make(map[string]reflect.Type, t.NumField())
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if key := yamlKeyOf(f); key != "" {
+			fields[key] = f.Type
+		}
+	}
+	var unknown []string
+	for iter := m.MapRange(); iter.Next(); {
+		key := fmt.Sprint(iter.Key().Interface())
+		if fieldType, ok := fields[key]; ok {
+			unknown = append(unknown, unknownYAMLKeys(iter.Value().Interface(), fieldType, prefix+key+".")...)
+		} else {
+			// This can be a mistyped value, such as a URL with a password, so do not print it.
+			if !plainYAMLKey.MatchString(key) {
+				key = "<not a plain key>"
+			}
+			unknown = append(unknown, prefix+key)
+		}
+	}
+	sort.Strings(unknown)
+	return unknown
 }
 
 // Placeholder keys of the three core fields the engines disagree on the name of,
@@ -1042,7 +1084,6 @@ var (
 	toolCallYAMLKeys    []string
 	datasetYAMLKeys     []string
 	sslYAMLKeys         []string
-	configYAMLKeySet    map[string]bool
 )
 
 func init() {
@@ -1062,14 +1103,6 @@ func init() {
 	sslYAMLKeys = yamlKeysOf(reflect.TypeOf(SSLConfig{}))
 	for _, key := range latenciesYAMLKeys {
 		latenciesYAMLKeySet[key] = true
-	}
-
-	// The engine-owned groups are tagged yaml:"-", so they are absent from this
-	// set by construction; the engine claims them by consuming them.
-	configKeys := yamlKeysOf(reflect.TypeOf(Configuration{}))
-	configYAMLKeySet = make(map[string]bool, len(configKeys))
-	for _, key := range configKeys {
-		configYAMLKeySet[key] = true
 	}
 }
 
@@ -1097,14 +1130,20 @@ func collectFieldMeta(t reflect.Type) {
 func yamlKeysOf(t reflect.Type) []string {
 	var keys []string
 	for i := range t.NumField() {
-		f := t.Field(i)
-		yamlKey := strings.SplitN(f.Tag.Get("yaml"), ",", 2)[0]
-		if yamlKey == "" || yamlKey == "-" {
-			continue
+		if yamlKey := yamlKeyOf(t.Field(i)); yamlKey != "" {
+			keys = append(keys, yamlKey)
 		}
-		keys = append(keys, yamlKey)
 	}
 	return keys
+}
+
+// yamlKeyOf returns the YAML key name of f, or "" if it has none.
+func yamlKeyOf(f reflect.StructField) string {
+	key := strings.SplitN(f.Tag.Get("yaml"), ",", 2)[0]
+	if key == "-" {
+		return ""
+	}
+	return key
 }
 
 // normalizeDurationStrings converts duration string values (e.g. "1s") in raw
