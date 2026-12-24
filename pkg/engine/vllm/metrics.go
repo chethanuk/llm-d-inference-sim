@@ -1234,9 +1234,9 @@ func (m *vllmMetricsAdapter) setInitialValues() {
 			m.promptTokensBySourceTotal.WithLabelValues(m.config.DisplayModelName, source).Add(0)
 		}
 		m.promptTokensCachedTotal.WithLabelValues(m.config.DisplayModelName).Add(0)
-		for _, reason := range vllmFinishReasons {
-			m.requestSuccessTotal.WithLabelValues(m.config.DisplayModelName, reason).Add(0)
-		}
+	}
+	for _, reason := range vllmFinishReasons {
+		m.requestSuccessTotal.WithLabelValues(m.config.DisplayModelName, reason).Add(0)
 	}
 	m.cacheConfig.WithLabelValues(
 		strconv.Itoa(m.config.KVCache.TokenBlockSize),
