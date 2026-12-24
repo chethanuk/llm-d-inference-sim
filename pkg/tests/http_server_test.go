@@ -525,7 +525,7 @@ var _ = Describe("Server", forEachEngine(func() {
 
 }))
 
-// vLLM's FastAPI default handler answers unmatched routes and methods with a JSON
+// In both engines, FastAPI's default handler answers unmatched routes and methods with a JSON
 // detail body, so clients parsing JSON errors must not see plain text.
 var _ = Describe("Server unmatched routes", forEachEngine(func() {
 	do := func(method string, path string) (*http.Response, []byte) {
