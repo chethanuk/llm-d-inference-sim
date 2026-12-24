@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/valyala/fasthttp"
@@ -148,6 +149,8 @@ type ChatCompletionsResponse struct {
 	baseCompletionsResponse
 	// Choices list of Choices of the response, according of OpenAI API
 	Choices []ChatRespChoice `json:"choices"`
+	// PromptTokenIDs holds the prompt token ids
+	PromptTokenIDs []uint32 `json:"prompt_token_ids,omitempty"`
 	// ECTransferParams holds simulated encoder-cache transfer params per mm hash
 	ECTransferParams map[string]ECTransferParams `json:"ec_transfer_params,omitempty"`
 }
@@ -488,6 +491,8 @@ type ChatRespChoice struct {
 	Message Message `json:"message"`
 	// Logprobs contains the log probabilities for the response
 	Logprobs *ChatLogprobs `json:"logprobs,omitempty"`
+	// TokenIDs holds the output token ids
+	TokenIDs []uint32 `json:"token_ids,omitempty"`
 }
 
 // TextCompletionsResponse defines structure of /completions response
@@ -504,6 +509,12 @@ type TextRespChoice struct {
 	Text string `json:"text"`
 	// Logprobs contains the log probabilities for the response
 	Logprobs *TextLogprobs `json:"logprobs,omitempty"`
+	// PromptTokenIDs holds the prompt token ids when return_token_ids is set; a stream sends them
+	// in the first chunk of each choice
+	PromptTokenIDs []uint32 `json:"prompt_token_ids,omitempty"`
+	// TokenIDs holds the output token ids when return_token_ids is set; a stream sends each
+	// chunk's own ids
+	TokenIDs []uint32 `json:"token_ids,omitempty"`
 }
 
 // CompletionsRespChunk is an interface that defines a single response chunk
@@ -516,6 +527,9 @@ type ChatCompletionsRespChunk struct {
 	Choices []ChatRespChunkChoice `json:"choices"`
 	// Modality is set to "image" on the synthetic image chunk sent after tokens.
 	Modality string `json:"modality,omitempty"`
+	// PromptTokenIDs holds the prompt token ids; a stream sends them in the first chunk of each
+	// choice
+	PromptTokenIDs []uint32 `json:"prompt_token_ids,omitempty"`
 }
 
 // ChatRespChunkChoice represents a single chat completions response choice in case of streaming
@@ -525,6 +539,8 @@ type ChatRespChunkChoice struct {
 	Delta Message `json:"delta"`
 	// Logprobs contains the log probabilities for the response chunk
 	Logprobs *ChatLogprobs `json:"logprobs,omitempty"`
+	// TokenIDs holds the chunk's output token ids
+	TokenIDs []uint32 `json:"token_ids,omitempty"`
 }
 
 // GenerationResponse defines structure of generation response
@@ -619,27 +635,25 @@ func CreateTextRespChoice(base baseResponseChoice, text string) TextRespChoice {
 	return TextRespChoice{baseResponseChoice: base, Text: text, Logprobs: nil}
 }
 
-func CreateBaseCompletionsResponse(created int64, model string, usage *Usage, requestID string, doRemoteDecode bool) baseCompletionsResponse {
-	baseResp := baseCompletionsResponse{
+func CreateBaseCompletionsResponse(created int64, model string, usage *Usage, requestID string, kvParams *KVTransferParams) baseCompletionsResponse {
+	return baseCompletionsResponse{
 		baseResponse: baseResponse{
 			Model:     model,
 			RequestID: requestID,
+			KVParams:  kvParams,
 		},
 		Created: created,
 		Usage:   usage,
 	}
-	if doRemoteDecode {
-		baseResp.KVParams = BuildPrefillKVTransferParams()
-	}
-	return baseResp
 }
 
 // BuildPrefillKVTransferParams returns a KVTransferParams populated with the
 // hard-coded "this pod did the prefill" values used by the simulator across all
 // completion-style endpoints. The fields are placeholders — a real prefill pod
 // would set these from its own engine/host/port and the blocks it produced.
-func BuildPrefillKVTransferParams() *KVTransferParams {
-	return &KVTransferParams{
+// A positive leaseDuration starts a lease on the blocks.
+func BuildPrefillKVTransferParams(leaseDuration time.Duration) *KVTransferParams {
+	params := &KVTransferParams{
 		DoRemoteDecode:  false,
 		DoRemotePrefill: true,
 		RemoteBlockIds:  []string{"DUMMY_ID"},
@@ -648,6 +662,10 @@ func BuildPrefillKVTransferParams() *KVTransferParams {
 		RemotePort:      1234,
 		TPSize:          1,
 	}
+	if leaseDuration > 0 {
+		params.RemoteBlocksExpiryUnixMs = time.Now().Add(leaseDuration).UnixMilli()
+	}
+	return params
 }
 
 // GetRequestID returns the request ID from the response
@@ -690,7 +708,7 @@ func CreateGenerationResponse(base baseCompletionsResponse, tokens *Tokenized) *
 }
 
 func CreateResponsesResponse(model string, requestID string, createdAt int64,
-	instructions *string, output []OutputItem, usage *ResponsesUsage, doRemoteDecode bool) *ResponsesResponse {
+	instructions *string, output []OutputItem, usage *ResponsesUsage, kvParams *KVTransferParams) *ResponsesResponse {
 	if output == nil {
 		output = []OutputItem{}
 	}
@@ -700,6 +718,7 @@ func CreateResponsesResponse(model string, requestID string, createdAt int64,
 			Model:     model,
 			Object:    ResponsesObject,
 			RequestID: requestID,
+			KVParams:  kvParams,
 		},
 		CreatedAt:         createdAt,
 		Status:            ResponsesStatusCompleted,
@@ -710,9 +729,6 @@ func CreateResponsesResponse(model string, requestID string, createdAt int64,
 		ParallelToolCalls: true,
 		ToolChoice:        (ToolChoice{}).responsesChoice(false),
 		Tools:             []responses.FunctionToolParam{},
-	}
-	if doRemoteDecode {
-		resp.KVParams = BuildPrefillKVTransferParams()
 	}
 	return resp
 }
@@ -887,9 +903,14 @@ type ResponsesItemEvent struct {
 // GenerateResponse defines structure of generate response
 type GenerateResponse struct {
 	baseResponse
-	Choices          []GenerateRespChoice        `json:"choices"`
-	GenRequestID     string                      `json:"request_id"`
-	ECTransferParams map[string]ECTransferParams `json:"ec_transfer_params"`
+	Created          int64                          `json:"created,omitempty"`
+	Usage            *Usage                         `json:"usage,omitempty"`
+	Choices          []GenerateRespChoice           `json:"choices"`
+	GenRequestID     string                         `json:"request_id"`
+	PromptTokenIDs   []uint32                       `json:"prompt_token_ids"`
+	MMPlaceholders   map[string][]RenderPlaceholder `json:"mm_placeholders"`
+	MMHashes         map[string][]string            `json:"mm_hashes"`
+	ECTransferParams map[string]ECTransferParams    `json:"ec_transfer_params"`
 }
 
 type GenerateRespChoice struct {
@@ -898,9 +919,12 @@ type GenerateRespChoice struct {
 }
 
 type GenerateStreamResponse struct {
-	RequestID string               `json:"request_id"`
-	Choices   []GenerateRespChoice `json:"choices"`
-	Usage     *Usage               `json:"usage,omitempty"`
+	RequestID      string                         `json:"request_id"`
+	Choices        []GenerateRespChoice           `json:"choices"`
+	PromptTokenIDs []uint32                       `json:"prompt_token_ids,omitempty"`
+	MMPlaceholders map[string][]RenderPlaceholder `json:"mm_placeholders,omitempty"`
+	MMHashes       map[string][]string            `json:"mm_hashes,omitempty"`
+	Usage          *Usage                         `json:"usage,omitempty"`
 }
 
 type ECTransferParams struct {
@@ -1033,7 +1057,7 @@ func (r *MessagesResponse) GetRequestID() string { return r.RequestID }
 
 // CreateMessagesResponse builds a complete non-streaming Messages API response.
 func CreateMessagesResponse(model, requestID, stopReason string,
-	content []MessagesContentBlock, usage MessagesUsage, doRemoteDecode bool) *MessagesResponse {
+	content []MessagesContentBlock, usage MessagesUsage, kvParams *KVTransferParams) *MessagesResponse {
 	sr := stopReason
 	if content == nil {
 		content = []MessagesContentBlock{}
@@ -1047,10 +1071,8 @@ func CreateMessagesResponse(model, requestID, stopReason string,
 		StopReason:   &sr,
 		StopSequence: nil,
 		Usage:        usage,
+		KVParams:     kvParams,
 		RequestID:    requestID,
-	}
-	if doRemoteDecode {
-		resp.KVParams = BuildPrefillKVTransferParams()
 	}
 	return resp
 }

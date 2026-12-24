@@ -28,7 +28,6 @@ import (
 	"github.com/llm-d/llm-d-inference-sim/pkg/api"
 	"github.com/llm-d/llm-d-inference-sim/pkg/common"
 	"github.com/llm-d/llm-d-inference-sim/pkg/communication"
-	"github.com/llm-d/llm-d-inference-sim/pkg/endpoint"
 )
 
 // matchedStopNull is the literal JSON null sglang reports in matched_stop
@@ -45,11 +44,11 @@ const objectError = "error"
 // simulated. Readiness is therefore probed at the core's /health/ready,
 // not at sglang's /ready.
 func (Engine) BindHTTP(r *fasthttprouter.Router, comm *communication.Communication) {
-	handle := comm.DecisionHandler(endpoint.SGLangSystemOneProtocol, systemOneResponse, writeSystemOneParseError)
+	handle := comm.DecisionHandler(newSystemOneProtocol, writeSystemOneParseError)
 	r.POST("/v1/systemone", func(ctx *fasthttp.RequestCtx) {
 		mediaType, _, err := mime.ParseMediaType(string(ctx.Request.Header.ContentType()))
 		if err != nil || mediaType != "application/json" {
-			writeSystemOneParseError(ctx, &endpoint.SGLangSystemOneSchemaError{
+			writeSystemOneParseError(ctx, &SGLangSystemOneSchemaError{
 				Type: "value_error", Loc: []any{"header", "content-type"},
 				Msg: "Unsupported Media Type: Only 'application/json' is allowed",
 			})
@@ -59,23 +58,14 @@ func (Engine) BindHTTP(r *fasthttprouter.Router, comm *communication.Communicati
 	})
 }
 
-func systemOneResponse(req *endpoint.DecisionRequest, _ string, usage api.OpenAIDecisionUsage) any {
-	// The simulated worker emits a token to drive timing.
-	return endpoint.SGLangSystemOneResponse{
-		Model:   req.DefaultModel,
-		Answers: req.SGLangSystemOneAnswers(),
-		Usage:   api.DecisionUsage{InputTokens: usage.InputTokens},
-	}
-}
-
 func writeSystemOneParseError(ctx *fasthttp.RequestCtx, err error) bool {
-	var schemaErr *endpoint.SGLangSystemOneSchemaError
+	var schemaErr *SGLangSystemOneSchemaError
 	if !errors.As(err, &schemaErr) {
 		return false
 	}
 	body, _ := json.Marshal(struct {
-		Detail []*endpoint.SGLangSystemOneSchemaError `json:"detail"`
-	}{Detail: []*endpoint.SGLangSystemOneSchemaError{schemaErr}})
+		Detail []*SGLangSystemOneSchemaError `json:"detail"`
+	}{Detail: []*SGLangSystemOneSchemaError{schemaErr}})
 	ctx.SetStatusCode(fasthttp.StatusUnprocessableEntity)
 	ctx.SetContentType("application/json")
 	ctx.SetBody(body)
@@ -194,6 +184,9 @@ func (Engine) EmptyModelNotFound(route api.ErrorRoute) bool {
 	return route == api.ErrorRouteResponses
 }
 
+// ReadsRequestIDHeader is false: sglang does not read X-Request-Id.
+func (Engine) ReadsRequestIDHeader(api.ErrorRoute) bool { return false }
+
 // QueueFullStatus is 503, the status sglang's scheduler aborts a request with
 // when --max-queued-requests is reached.
 func (Engine) QueueFullStatus() int { return fasthttp.StatusServiceUnavailable }
@@ -241,9 +234,27 @@ func (Engine) DecorateTokenizeResponse(resp api.TokenizeResponse, _ api.Tokenize
 // assistant message's reasoning prefix under.
 func (Engine) ReasoningFieldName() string { return api.ReasoningContentField }
 
+// DataParallelRankLabel reports "dp_rank", the label sglang puts the
+// data-parallel rank of each series under.
+func (Engine) DataParallelRankLabel() string { return "dp_rank" }
+
+// DataParallelRankRoutes lists the routes on which sglang reads the rank
+// header.
+func (Engine) DataParallelRankRoutes() []string {
+	return []string{"/v1/chat/completions", "/v1/completions", "/v1/responses"}
+}
+
 // ChatReasoningUsage is true: sglang puts the reasoning-token count in every
 // chat-completion usage.
 func (Engine) ChatReasoningUsage() bool { return true }
+
+// ChatReturnTokenIDs is false: sglang's chat completions return token ids in a
+// different layout from vLLM's, which the simulator does not model.
+func (Engine) ChatReturnTokenIDs() bool { return false }
+
+// ForwardedPromptTokenIDs is false: sglang's chat completions have no
+// kv_transfer_params, so they always render the messages.
+func (Engine) ForwardedPromptTokenIDs(*common.Configuration) bool { return false }
 
 // messagesErrorBody puts the error in the Anthropic envelope, with the type
 // mapped to Anthropic's vocabulary and a server error's message replaced.

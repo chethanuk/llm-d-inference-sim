@@ -23,6 +23,7 @@ import (
 	"maps"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -44,6 +45,16 @@ const (
 	FailureTypeServerError    = "server_error"
 	FailureTypeInvalidRequest = "invalid_request"
 	FailureTypeModelNotFound  = "model_not_found"
+
+	// Policies for a decode request whose KV lease has run out
+	KVLeaseExpiredPolicyFail    = "fail"
+	KVLeaseExpiredPolicyCorrupt = "corrupt"
+
+	// Mid-stream failure type constants
+	StreamFailureTypeAbort      = "abort"
+	StreamFailureTypeDisconnect = "disconnect"
+	StreamFailureTypeErrorEvent = "error_event"
+	StreamFailureTypeStall      = "stall"
 
 	StopFinishReason           = "stop"
 	LengthFinishReason         = "length"
@@ -73,6 +84,12 @@ const (
 )
 
 var (
+	// ValidStreamFailureTypes lists the mid-stream failure types, sorted so that
+	// a seeded run draws the same sequence of types.
+	ValidStreamFailureTypes = []string{
+		StreamFailureTypeAbort, StreamFailureTypeDisconnect, StreamFailureTypeErrorEvent, StreamFailureTypeStall,
+	}
+
 	// ValidFinishReasons are the finish reasons fake request-success-total
 	// accepts: vLLM's own, plus the simulator's legacy ones.
 	ValidFinishReasons = map[string]struct{}{
@@ -195,6 +212,13 @@ type Configuration struct {
 	// If a request specifies cache_hit_threshold, it takes precedence over this global value.
 	GlobalCacheHitThreshold float64 `yaml:"global-cache-hit-threshold" json:"global-cache-hit-threshold"`
 
+	// KVLeaseDuration is how long the KV blocks of a prefill stay readable by a
+	// decode request, 0 means without limit
+	KVLeaseDuration time.Duration `yaml:"kv-lease-duration" json:"kv-lease-duration"`
+	// KVLeaseExpiredPolicy is what a decode request gets when it arrives after
+	// the lease in its kv_transfer_params has run out: "fail" or "corrupt"
+	KVLeaseExpiredPolicy string `yaml:"kv-lease-expired-policy" json:"kv-lease-expired-policy"`
+
 	// KVCache groups KV-cache sizing, hashing, and ZMQ event settings. KV-cache
 	// transfer latencies and the global cache-hit threshold are configured
 	// separately. Constructed entirely by the active engine (see
@@ -214,12 +238,25 @@ type Configuration struct {
 	FailureInjectionRate int `yaml:"failure-injection-rate" json:"failure-injection-rate" admin:"configurable"`
 	// FailureTypes is a list of specific failure types to inject (empty means all types)
 	FailureTypes []string `yaml:"failure-types" json:"failure-types" admin:"configurable"`
+	// StreamFailureInjectionRate is the probability (0-100) that a streamed chat
+	// or text completion fails mid-stream
+	StreamFailureInjectionRate int `yaml:"stream-failure-injection-rate" json:"stream-failure-injection-rate" admin:"configurable"`
+	// StreamFailureTypes is a list of mid-stream failure types to inject (empty means all types)
+	StreamFailureTypes []string `yaml:"stream-failure-types" json:"stream-failure-types" admin:"configurable"`
+	// StreamFailureAfterTokens is the number of tokens a choice streams before it fails
+	StreamFailureAfterTokens int `yaml:"stream-failure-after-tokens" json:"stream-failure-after-tokens" admin:"configurable"`
+	// StreamFailureAfterTokensMax, when not 0, makes the number of tokens a choice
+	// streams before it fails a random value from StreamFailureAfterTokens to it
+	StreamFailureAfterTokensMax int `yaml:"stream-failure-after-tokens-max" json:"stream-failure-after-tokens-max" admin:"configurable"`
 
 	// DPSize is data parallel size - a number of ranks to run, minimum is 1, maximum is 8, default is 1
 	DPSize int `yaml:"data-parallel-size" json:"data-parallel-size"`
 	// Rank specifies the rank of this instance. Only used when running Data Parallel
 	// ranks as separate processes. If set, data-parallel-size is ignored
 	Rank int `yaml:"data-parallel-rank" json:"data-parallel-rank"`
+	// DPSinglePort serves all data-parallel-size ranks on port and picks the
+	// rank of each request from its x-data-parallel-rank header.
+	DPSinglePort bool `yaml:"data-parallel-single-port" json:"data-parallel-single-port"`
 
 	// SSL groups the HTTPS certificate settings.
 	SSL SSLConfig `yaml:"ssl" json:"ssl"`
@@ -273,6 +310,12 @@ type Configuration struct {
 	// EnableReasoningParser controls vLLM-style completion token details.
 	// ReasoningPercentage controls the emitted split independently.
 	EnableReasoningParser bool `yaml:"-" json:"enable-reasoning-parser"`
+	// EnablePromptTokenIDs is vLLM's --enable-prompt-token-ids.
+	EnablePromptTokenIDs bool `yaml:"-" json:"enable-prompt-token-ids"`
+
+	// OTLPTracesEndpoint is where request trace spans are exported, empty for no
+	// tracing. Engine-owned (yaml:"-"), like EnableSleepMode.
+	OTLPTracesEndpoint string `yaml:"-" json:"otlp-traces-endpoint"`
 
 	// DefaultEmbeddingDimensions is the default size of embedding vectors when the request does not specify dimensions.
 	// Used by the /v1/embeddings endpoint. Default is 384.
@@ -310,6 +353,10 @@ type Configuration struct {
 	// MaxRequestBodySizeMB sets the maximum allowed request body size in megabytes for the HTTP server.
 	// Default is 4 (matching the fasthttp built-in default). Must be between 1 and 512.
 	MaxRequestBodySizeMB int `yaml:"max-request-body-size-mb" json:"max-request-body-size-mb"`
+
+	// Warnings holds messages about the given settings, for the caller to log
+	// at startup: the log verbosity is not set yet while they are read.
+	Warnings []string `yaml:"-" json:"-"`
 }
 
 type LoraModule struct {
@@ -549,6 +596,7 @@ func NewConfig() *Configuration {
 			ObjectToolCallNotRequiredParamProbability: 50,
 			ToolCallExtraCallProbability:              45,
 		},
+		KVLeaseExpiredPolicy:       KVLeaseExpiredPolicyFail,
 		DPSize:                     1,
 		Rank:                       -1,
 		Dataset:                    DatasetConfig{DatasetTableName: DefaultDSTableName},
@@ -558,6 +606,7 @@ func NewConfig() *Configuration {
 		MaxCompletionPrompts:       128,
 		MaxEmbeddingDimensions:     65536,
 		MaxLogprobs:                20,
+		StreamFailureAfterTokens:   1,
 		FakeMetricsRefreshInterval: 100 * time.Millisecond,
 		MaxRequestBodySizeMB:       4,
 		RenderURL:                  "",
@@ -783,6 +832,13 @@ func (c *Configuration) validate() error {
 	// length n and is unknown at config time. Runtime clamping in
 	// RandomNormDuration handles oversized std-devs.
 
+	if c.KVLeaseDuration < 0 {
+		return errors.New("kv-lease-duration cannot be negative")
+	}
+	if c.KVLeaseExpiredPolicy != KVLeaseExpiredPolicyFail && c.KVLeaseExpiredPolicy != KVLeaseExpiredPolicyCorrupt {
+		return fmt.Errorf("invalid kv-lease-expired-policy '%s', valid values are 'fail' and 'corrupt'", c.KVLeaseExpiredPolicy)
+	}
+
 	if c.Latencies.TimeToGenerateImage < 0 {
 		return errors.New("time to generate image cannot be negative")
 	}
@@ -874,6 +930,22 @@ func (c *Configuration) validate() error {
 		}
 	}
 
+	if c.StreamFailureInjectionRate < 0 || c.StreamFailureInjectionRate > 100 {
+		return errors.New("stream failure injection rate should be between 0 and 100")
+	}
+	for _, ft := range c.StreamFailureTypes {
+		if !slices.Contains(ValidStreamFailureTypes, ft) {
+			return fmt.Errorf("invalid stream failure type '%s', valid types are: %s", ft,
+				strings.Join(ValidStreamFailureTypes, ", "))
+		}
+	}
+	if c.StreamFailureAfterTokens < 1 {
+		return errors.New("stream failure after tokens should be at least 1")
+	}
+	if c.StreamFailureAfterTokensMax != 0 && c.StreamFailureAfterTokensMax < c.StreamFailureAfterTokens {
+		return errors.New("stream failure after tokens max should be 0 or at least stream failure after tokens")
+	}
+
 	if c.DPSize < 1 || c.DPSize > 8 {
 		return errors.New("data parallel size must be between 1 and 8")
 	}
@@ -884,7 +956,7 @@ func (c *Configuration) validate() error {
 
 	// In data-parallel-size mode each rank after the first listens on port + rank,
 	// so the highest port in use must stay within the valid TCP range.
-	if c.Rank < 0 && c.Port+c.DPSize-1 > 65535 {
+	if c.Rank < 0 && !c.DPSinglePort && c.Port+c.DPSize-1 > 65535 {
 		return fmt.Errorf("port '%d' is too high for data parallel size %d: the last rank would listen on port %d",
 			c.Port, c.DPSize, c.Port+c.DPSize-1)
 	}

@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/valyala/fasthttp"
 	"k8s.io/klog/v2"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -135,8 +134,9 @@ func Start(ctx context.Context, config *common.Configuration, logger logr.Logger
 		// Offset the serving port per rank only in --data-parallel-size mode
 		// (all ranks share one pod IP, so they must differ by port). In
 		// --data-parallel-rank mode each rank is a separate pod (distinct IP),
+		// and in --data-parallel-single-port mode the ranks share one listener,
 		// so the serving port stays at --port as started.
-		if dpRank > 0 {
+		if dpRank > 0 && !config.DPSinglePort {
 			rankConfig.Port = config.Port + dpRank
 		}
 		// Offset ZMQ endpoints by the rank: dpRank when this process
@@ -236,7 +236,8 @@ func (s *Simulator) InitializeSim(ctx context.Context) error {
 }
 
 // Stop cancels the internal drain context, causing all internal goroutines
-// (workers, metrics, kvcache) to stop cleanly, then closes the metrics bus.
+// (workers, metrics, kvcache) to stop cleanly, then closes the metrics bus and
+// exports the pending trace spans.
 // It must be called by the communication layer after all open requests have
 // been drained.
 func (s *Simulator) Stop() {
@@ -244,6 +245,14 @@ func (s *Simulator) Stop() {
 	if s.Context.metricsBus != nil {
 		if err := s.Context.metricsBus.Close(); err != nil {
 			s.Context.logger.Error(err, "failed to close the metrics bus")
+		}
+	}
+	if s.Context.requestTracer != nil {
+		const exportTimeout = 2 * time.Second
+		ctx, cancel := context.WithTimeout(context.Background(), exportTimeout)
+		defer cancel()
+		if err := s.Context.requestTracer.Shutdown(ctx); err != nil {
+			s.Context.logger.Error(err, "failed to export the pending trace spans")
 		}
 	}
 }
@@ -377,12 +386,17 @@ func (s *Simulator) HandleRequest(ctx context.Context, req endpoint.Request) (nu
 		failure := getRandomFailure(s.Context.Config(), s.Context.Random)
 		return 0, false, nil, &failure, true
 	}
+	// A request the check above fails is never also failed mid-stream. One
+	// that carries a mid-stream failure already got it from a request header.
+	if req.IsStream() && req.StreamFailure() == nil && req.AcceptsStreamFailure() {
+		req.SetStreamFailure(getStreamFailure(s.Context.Config(), s.Context.Random))
+	}
 
 	// the model defined in the request should be checked here; an empty model means the served model
-	if model := req.GetModel(); model != "" && !s.Context.isValidModel(model) {
-		serverErr := api.NewError(fmt.Sprintf("The model `%s` does not exist.",
-			model), fasthttp.StatusNotFound, nil)
-		return 0, false, nil, &serverErr, false
+	if model := req.GetModel(); model != "" {
+		if serverErr := s.Context.ValidateModel(model); serverErr != nil {
+			return 0, false, nil, serverErr, false
+		}
 	}
 
 	// the model is valid, update the displayed model which will be different from the model mentioned in the request only in case of base model aliases
@@ -507,17 +521,25 @@ func (s *Simulator) simulateResponseProcessing(respCtx endpoint.ResponseContext)
 
 		nTokens := 0
 		startDecode := time.Now()
+		tokenDue := startDecode
 		if endpoint.RespIsEmpty(respCtx) {
 			common.WriteToChannel(reqCtx.ResponseChannel(),
 				&endpoint.ResponseInfo{RespCtx: respCtx, ChoiceIdx: choiceIdx}, s.Context.logger)
 		} else {
 			interval := s.Context.Config().StreamInterval
 			kvcacheEnabled := s.Context.Config().KVCache.EnableKVCache
+			// failAt is the number of tokens after which the stream writer fails
+			// the response, 0 for none. An abort failure is not the writer's: its
+			// response already ends after that many tokens.
+			failAt := 0
+			if failure := reqCtx.Request().StreamFailure(); failure != nil && failure.Type != common.StreamFailureTypeAbort {
+				failAt = failure.AfterTokens
+			}
 			buf := &api.Tokenized{Tokens: []uint32{}, Strings: []string{}}
 			// The first token is sent alone, the rest are grouped into chunks of up to interval tokens.
-			// A chunk never spans two tool calls.
+			// A chunk never spans two tool calls, and ends at failAt tokens.
 			flush := func(i, n int, toolCall *api.ToolCall, last bool) {
-				if i != 0 && len(buf.Tokens) < interval && i != n-1 {
+				if i != 0 && len(buf.Tokens) < interval && i != n-1 && generated != failAt {
 					return
 				}
 				respInfo := endpoint.ResponseInfo{Tokens: buf, RespCtx: respCtx, ToolCall: toolCall, ChoiceIdx: choiceIdx}
@@ -531,7 +553,7 @@ func (s *Simulator) simulateResponseProcessing(respCtx endpoint.ResponseContext)
 				n := len(respCtx.ResponseTokens().Tokens)
 				for i, token := range respCtx.ResponseTokens().Tokens {
 					if i != 0 {
-						if !s.Context.simulateInterTokenLatency(done) {
+						if !s.Context.simulateInterTokenLatency(&tokenDue, done) {
 							return generated, false
 						}
 						nTokens++
@@ -547,6 +569,9 @@ func (s *Simulator) simulateResponseProcessing(respCtx endpoint.ResponseContext)
 						reqCtx.KVCacheOnTokenGenerated(respCtx.ResponseTokens().Tokens[:i])
 					}
 					flush(i, n, nil, i == n-1)
+					if generated == failAt {
+						return generated, false
+					}
 				}
 			} else {
 				toolCalls := respCtx.ToolCalls()
@@ -558,7 +583,7 @@ func (s *Simulator) simulateResponseProcessing(respCtx endpoint.ResponseContext)
 					n := len(args.Tokens)
 					for i, token := range args.Tokens {
 						if i != 0 {
-							if !s.Context.simulateInterTokenLatency(done) {
+							if !s.Context.simulateInterTokenLatency(&tokenDue, done) {
 								return generated, false
 							}
 							nTokens++
@@ -572,6 +597,9 @@ func (s *Simulator) simulateResponseProcessing(respCtx endpoint.ResponseContext)
 							emitted = append(emitted, token)
 						}
 						flush(i, n, &toolCalls[tcIdx], tcIdx == len(toolCalls)-1 && i == n-1)
+						if generated == failAt {
+							return generated, false
+						}
 					}
 				}
 			}

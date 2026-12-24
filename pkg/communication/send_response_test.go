@@ -23,6 +23,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr/funcr"
 	. "github.com/onsi/ginkgo/v2"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/llm-d/llm-d-inference-sim/pkg/api"
 	"github.com/llm-d/llm-d-inference-sim/pkg/common"
+	"github.com/llm-d/llm-d-inference-sim/pkg/common/tracing"
 	"github.com/llm-d/llm-d-inference-sim/pkg/endpoint"
 	"github.com/llm-d/llm-d-inference-sim/pkg/kvcache"
 	"github.com/llm-d/llm-d-inference-sim/pkg/metrics"
@@ -49,6 +51,10 @@ type stubEngine struct {
 // NewKVEventEncoder is never called: these tests leave the KV cache disabled,
 // and the simulator only builds an encoder when it is enabled.
 func (stubEngine) NewKVEventEncoder(_ common.Configuration) (kvcache.EventEncoder, error) {
+	return nil, nil
+}
+
+func (stubEngine) NewRequestTracer(common.Configuration) (tracing.RequestTracer, error) {
 	return nil, nil
 }
 
@@ -170,7 +176,7 @@ var _ = Describe("sendStream missing-choice guard", func() {
 		httpCtx.SetStatusCode(fasthttp.StatusOK)
 		httpCtx.SetContentType("text/event-stream")
 
-		c.sendStream(httpCtx, filtered, &textComplHTTPRespBuilder{transport: c.transport}, numChoices, first, func() {})
+		c.sendStream(httpCtx, filtered, &textComplHTTPRespBuilder{transport: c.transport}, numChoices, first, nil, func() {})
 
 		body, err := io.ReadAll(httpCtx.Response.BodyStream())
 		Expect(err).NotTo(HaveOccurred())
@@ -225,7 +231,7 @@ var _ = Describe("sendStream client disconnect", func() {
 		httpCtx.SetContentType("text/event-stream")
 
 		aborted := make(chan struct{})
-		c.sendStream(httpCtx, buffered, &textComplHTTPRespBuilder{transport: c.transport}, numChoices, first,
+		c.sendStream(httpCtx, buffered, &textComplHTTPRespBuilder{transport: c.transport}, numChoices, first, nil,
 			func() { close(aborted) })
 
 		// The goroutine is blocked writing the first chunk into the pipe, since
@@ -279,7 +285,7 @@ var _ = Describe("sendStream sub-request error", func() {
 		c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
 		httpCtx := &fasthttp.RequestCtx{}
 		aborted := make(chan struct{})
-		c.sendStream(httpCtx, pending, &textComplHTTPRespBuilder{transport: c.transport}, numChoices, first,
+		c.sendStream(httpCtx, pending, &textComplHTTPRespBuilder{transport: c.transport}, numChoices, first, nil,
 			func() { close(aborted) })
 
 		body, err := io.ReadAll(httpCtx.Response.BodyStream())
@@ -324,7 +330,7 @@ var _ = Describe("handleStream first-response error", func() {
 		c := &Communication{logger: klog.Background(), transport: transport}
 		httpCtx := &fasthttp.RequestCtx{}
 		httpCtx.Request.SetRequestURI("/v1/messages")
-		handedOff := c.handleStream(httpCtx, failed(), &textComplHTTPRespBuilder{transport: transport}, 1, func() {})
+		handedOff := c.handleStream(httpCtx, failed(), &textComplHTTPRespBuilder{transport: transport}, 1, nil, func() {})
 
 		Expect(transport.asked).To(Equal(1))
 		Expect(transport.code).To(Equal(fasthttp.StatusServiceUnavailable))
@@ -341,7 +347,7 @@ var _ = Describe("handleStream first-response error", func() {
 		httpCtx := newCompletionsRequestCtx("")
 		aborted := make(chan struct{})
 		var abortOnce sync.Once
-		handedOff := c.handleStream(httpCtx, failed(), &textComplHTTPRespBuilder{transport: transport}, 1,
+		handedOff := c.handleStream(httpCtx, failed(), &textComplHTTPRespBuilder{transport: transport}, 1, nil,
 			func() { abortOnce.Do(func() { close(aborted) }) })
 
 		// The other sub-requests are stopped before the client reads anything.
@@ -357,6 +363,27 @@ var _ = Describe("handleStream first-response error", func() {
 		Expect(frames[0]).To(ContainSubstring("waiting requests queue is full"))
 		Expect(frames[1]).To(Equal("data: [DONE]"))
 	})
+
+	DescribeTable("gives back the X-Stream-Failure value of the failed request",
+		func(inBand bool, value string) {
+			transport := &streamErrorRecorder{inBand: inBand}
+			c := &Communication{logger: klog.Background(), transport: transport}
+			req := &api.ChatCompletionsRequest{}
+			Expect(applyStreamFailureHeader(req, value)).To(BeNil())
+			httpCtx := newCompletionsRequestCtx("")
+			if c.handleStream(httpCtx, failed(), &textComplHTTPRespBuilder{transport: transport}, 1,
+				req.StreamFailure(), func() {}) {
+				_, err := io.ReadAll(httpCtx.Response.BodyStream())
+				Expect(err).NotTo(HaveOccurred())
+			}
+
+			retry := &api.ChatCompletionsRequest{}
+			Expect(applyStreamFailureHeader(retry, value)).To(BeNil())
+			Expect(retry.StreamFailure()).NotTo(BeNil())
+		},
+		Entry("with an error status", false, "abort;after=2;id=unit-first-error-status"),
+		Entry("with an error frame", true, "abort;after=2;id=unit-first-error-frame"),
+	)
 })
 
 // The choices of one request can end with different finish reasons: under a
@@ -395,7 +422,7 @@ var _ = Describe("sendStream cache_threshold choice", func() {
 
 		c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
 		httpCtx := &fasthttp.RequestCtx{}
-		c.sendStream(httpCtx, merged, &textComplHTTPRespBuilder{transport: c.transport}, 2, first, func() {})
+		c.sendStream(httpCtx, merged, &textComplHTTPRespBuilder{transport: c.transport}, 2, first, nil, func() {})
 
 		body, err := io.ReadAll(httpCtx.Response.BodyStream())
 		Expect(err).NotTo(HaveOccurred())
@@ -435,7 +462,7 @@ var _ = Describe("sendStream finish_reason per choice", func() {
 
 			c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
 			httpCtx := &fasthttp.RequestCtx{}
-			c.sendStream(httpCtx, merged, builder, 2, first, func() {})
+			c.sendStream(httpCtx, merged, builder, 2, first, nil, func() {})
 
 			out, err := io.ReadAll(httpCtx.Response.BodyStream())
 			Expect(err).NotTo(HaveOccurred())
@@ -482,7 +509,7 @@ var _ = Describe("sendStream finish_reason per choice", func() {
 
 		c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
 		httpCtx := &fasthttp.RequestCtx{}
-		c.sendStream(httpCtx, merged, &chatComplHTTPRespBuilder{transport: fakeTransport{}}, 2, first, func() {})
+		c.sendStream(httpCtx, merged, &chatComplHTTPRespBuilder{transport: fakeTransport{}}, 2, first, nil, func() {})
 
 		out, err := io.ReadAll(httpCtx.Response.BodyStream())
 		Expect(err).NotTo(HaveOccurred())
@@ -514,7 +541,7 @@ var _ = Describe("sendStream finish_reason per choice", func() {
 			var out []byte
 			if stream {
 				first := <-respChan.Channel
-				c.sendStream(httpCtx, *respChan, builder, numChoices, first, func() {})
+				c.sendStream(httpCtx, *respChan, builder, numChoices, first, nil, func() {})
 				var err error
 				out, err = io.ReadAll(httpCtx.Response.BodyStream())
 				Expect(err).NotTo(HaveOccurred())
@@ -564,7 +591,7 @@ var _ = Describe("sendStream responses events", func() {
 
 		c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
 		httpCtx := &fasthttp.RequestCtx{}
-		c.sendStream(httpCtx, *respChan, &responsesHTTPRespBuilder{}, 1, first, func() {})
+		c.sendStream(httpCtx, *respChan, &responsesHTTPRespBuilder{}, 1, first, nil, func() {})
 
 		out, err := io.ReadAll(httpCtx.Response.BodyStream())
 		Expect(err).NotTo(HaveOccurred())
@@ -682,7 +709,7 @@ var _ = Describe("Responses response envelopes", func() {
 		}
 
 		first := <-respChan.Channel
-		c.sendStream(httpCtx, *respChan, &responsesHTTPRespBuilder{}, 1, first, func() {})
+		c.sendStream(httpCtx, *respChan, &responsesHTTPRespBuilder{}, 1, first, nil, func() {})
 		out, err := io.ReadAll(httpCtx.Response.BodyStream())
 		Expect(err).NotTo(HaveOccurred())
 		var lastType string
@@ -882,4 +909,80 @@ var _ = Describe("handleHTTP abort", func() {
 		Expect(recorder.ctx.Done()).To(BeClosed())
 		Eventually(sim.OpenRequests).Should(BeZero())
 	})
+})
+
+// vLLM reports text_offset in characters (Python's len), as the OpenAI API
+// does, so a multi-byte UTF-8 character advances the offset by one, not by its
+// byte length.
+var _ = Describe("Text completions logprobs text_offset", func() {
+	const prompt = "Café au lait in 東京 costs ¥500 🙂 today"
+
+	// checkOffsets checks that every token's text_offset is the number of
+	// characters of the text before it.
+	checkOffsets := func(tokens []string, offsets []int) {
+		Expect(strings.Join(tokens, "")).To(Equal(prompt))
+		Expect(offsets).To(HaveLen(len(tokens)))
+		text := ""
+		for i, tok := range tokens {
+			Expect(offsets[i]).To(Equal(utf8.RuneCountInString(text)), "text_offset of token %d (%q)", i, tok)
+			text += tok
+		}
+	}
+
+	DescribeTable("counts characters, not bytes",
+		func(stream bool) {
+			// The prompt has multi-byte characters, so a byte count would differ.
+			Expect(utf8.RuneCountInString(prompt)).NotTo(Equal(len(prompt)))
+
+			ctx := context.Background()
+			sim := newRunningSim(ctx)
+
+			req := &endpoint.TextCompletionsParsedRequest{}
+			Expect(req.Unmarshal([]byte(fmt.Sprintf(`{"model":%q,"prompt":%q,"logprobs":1,"stream":%t}`,
+				common.TestModelName, prompt, stream)))).To(Succeed())
+			req.SetRequestID("text-offset")
+			numChoices, isStream, respChan, topErr, _ := sim.HandleRequest(ctx, req)
+			Expect(topErr).To(BeNil())
+			Expect(isStream).To(Equal(stream))
+
+			c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
+			httpCtx := &fasthttp.RequestCtx{}
+			builder := &textComplHTTPRespBuilder{transport: c.transport}
+
+			var tokens []string
+			var offsets []int
+			if !stream {
+				c.sendNonStream(httpCtx, *respChan, builder, numChoices)
+				Expect(httpCtx.Response.StatusCode()).To(Equal(fasthttp.StatusOK))
+				var resp api.TextCompletionsResponse
+				Expect(json.Unmarshal(httpCtx.Response.Body(), &resp)).To(Succeed())
+				Expect(resp.Choices).To(HaveLen(1))
+				Expect(resp.Choices[0].Logprobs).NotTo(BeNil())
+				tokens = resp.Choices[0].Logprobs.Tokens
+				offsets = resp.Choices[0].Logprobs.TextOffset
+			} else {
+				first := <-respChan.Channel
+				c.sendStream(httpCtx, *respChan, builder, numChoices, first, nil, func() {})
+				body, err := io.ReadAll(httpCtx.Response.BodyStream())
+				Expect(err).NotTo(HaveOccurred())
+				for _, line := range strings.Split(string(body), "\n") {
+					data, ok := strings.CutPrefix(line, "data: ")
+					if !ok || data == "[DONE]" {
+						continue
+					}
+					var chunk api.TextCompletionsResponse
+					Expect(json.Unmarshal([]byte(data), &chunk)).To(Succeed())
+					for _, choice := range chunk.Choices {
+						if choice.Logprobs != nil {
+							tokens = append(tokens, choice.Logprobs.Tokens...)
+							offsets = append(offsets, choice.Logprobs.TextOffset...)
+						}
+					}
+				}
+			}
+			checkOffsets(tokens, offsets)
+		},
+		Entry("non-streaming", false),
+		Entry("streaming", true),
+	)
 })

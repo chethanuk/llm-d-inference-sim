@@ -23,9 +23,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/openai/openai-go/v3/packages/param"
 	"github.com/openai/openai-go/v3/responses"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -50,6 +52,10 @@ type Request interface {
 	GetRequestID() string
 	// SetRequestID sets the request id
 	SetRequestID(id string)
+	// TraceContext returns the caller's trace context, invalid when it sent none
+	TraceContext() trace.SpanContext
+	// SetTraceContext sets the caller's trace context
+	SetTraceContext(traceContext trace.SpanContext)
 	// IsStream returns boolean that defines is response should be streamed
 	IsStream() bool
 	// GetModel returns model name as defined in the request
@@ -98,6 +104,9 @@ type Request interface {
 	// when the field is true, the prefill phase should be done on remote pod,
 	// whereas decode phase is done on local pod, thus this is a decode request
 	IsDoRemotePrefill() bool
+	// IsKVLeaseExpired returns true if this is a decode request and the lease on
+	// its remote KV blocks has run out by the given time
+	IsKVLeaseExpired(at time.Time) bool
 	// ExtractMaxTokens extracts the max tokens from the request:
 	// for chat completions - max_completion_tokens field is used
 	// for text completions - max_tokens field is used
@@ -106,6 +115,8 @@ type Request interface {
 	GetLogprobs() *int
 	// GetN returns the number of completion choices to generate, defaulting to 1
 	GetN() int
+	// GetReturnTokenIDs reports whether the response carries the prompt and output token ids
+	GetReturnTokenIDs() bool
 	// GetRawN returns the raw n pointer from the request, nil when the field was
 	// omitted. Used by validation to reject explicit n <= 0 while still allowing
 	// the absent case to default to 1.
@@ -130,6 +141,10 @@ type Request interface {
 	CacheThresholdFinishReason() bool
 	// SetCacheThresholdFinishReason sets cacheThresholdFinishReason
 	SetCacheThresholdFinishReason(bool)
+	// AcceptsStreamFailure reports whether a mid-stream failure can be injected
+	// into the request when it is streamed. Only true for chat and text
+	// completions.
+	AcceptsStreamFailure() bool
 	// SetSendImage records whether an image will be emitted with this response.
 	// Only meaningful for chat completions in omni mode; no-op for all other request types.
 	SetSendImage(bool)
@@ -143,12 +158,38 @@ type Request interface {
 	// ReasoningPercentageOverride returns the reasoning share this request
 	// carries, or nil when it carries none.
 	ReasoningPercentageOverride() *int
+	// SetUsesForwardedPromptTokenIDs records whether the request uses
+	// kv_transfer_params.prompt_token_ids as the prompt instead of rendering
+	// it. Call it before Unmarshal, which reads the field only when it is used.
+	// Requests that do not read the field ignore it.
+	SetUsesForwardedPromptTokenIDs(bool)
+	// SetStreamFailure records the mid-stream failure injected into this
+	// request. Only meaningful for chat and text completions; no-op for all
+	// other request types.
+	SetStreamFailure(*StreamFailure)
+	// StreamFailure returns the mid-stream failure injected into this request,
+	// or nil when there is none.
+	StreamFailure() *StreamFailure
+}
+
+// StreamFailure is a failure injected into a streamed response once a choice
+// has streamed AfterTokens tokens.
+type StreamFailure struct {
+	// Type is the failure type, one of common.ValidStreamFailureTypes.
+	Type string
+	// AfterTokens is the number of tokens a choice streams before it fails.
+	AfterTokens int
+	// HeaderValue is the X-Stream-Failure value the failure came from, empty
+	// for a failure drawn from the configuration.
+	HeaderValue string
 }
 
 // baseRequest contains base completions request related information
 type baseRequest struct {
 	// RequestID is the unique id of this request
 	RequestID string
+	// traceContext is the caller's trace context
+	traceContext trace.SpanContext
 	// Model defines Model name to use for "inference",
 	// could be base Model name or one of available LoRA adapters
 	Model string `json:"model"`
@@ -194,9 +235,14 @@ type baseCompletionsRequest struct {
 	// cacheThresholdFinishReason is a boolean value extracted from the request's HTTP header,
 	//  when true, forces a cache_threshold finish reason
 	cacheThresholdFinishReason bool
+	// streamFailure is the mid-stream failure injected into this request, or nil.
+	streamFailure *StreamFailure
 	// N is the number of completion choices to generate for each prompt.
 	// Optional and defaults to 1.
 	N *int `json:"n,omitempty"`
+	// ReturnTokenIDs adds the prompt and output token ids to the response: on completions on
+	// every engine, on chat completions only under vLLM (see the ChatReturnTokenIDs transport hook)
+	ReturnTokenIDs bool `json:"return_token_ids,omitempty"`
 }
 
 type KVTransferParams struct {
@@ -214,6 +260,9 @@ type KVTransferParams struct {
 	RemotePort int `json:"remote_port"`
 	// TPSize is the tensor parallelism size for KV cache transfer
 	TPSize int `json:"tp_size" default:"1"`
+	// RemoteBlocksExpiryUnixMs is when the lease on the remote blocks runs out, in
+	// Unix milliseconds, 0 when they have no lease.
+	RemoteBlocksExpiryUnixMs int64 `json:"remote_blocks_expiry_unix_ms,omitempty"`
 }
 
 // StreamOptions defines streaming options for streaming requests
@@ -271,6 +320,14 @@ func (b *baseRequest) GetRequestID() string {
 
 func (b *baseRequest) SetRequestID(id string) {
 	b.RequestID = id
+}
+
+func (b *baseRequest) TraceContext() trace.SpanContext {
+	return b.traceContext
+}
+
+func (b *baseRequest) SetTraceContext(traceContext trace.SpanContext) {
+	b.traceContext = traceContext
 }
 
 func (b *baseRequest) IsStream() bool {
@@ -336,6 +393,11 @@ func (b *baseRequest) IsDoRemotePrefill() bool {
 	return b.KVParams != nil && b.KVParams.DoRemotePrefill
 }
 
+func (b *baseRequest) IsKVLeaseExpired(at time.Time) bool {
+	return b.IsDoRemotePrefill() && b.KVParams.RemoteBlocksExpiryUnixMs != 0 &&
+		at.UnixMilli() >= b.KVParams.RemoteBlocksExpiryUnixMs
+}
+
 // GetNumberOfCachedPromptTokens returns the number of tokens in the prompt that are
 // in the local KV Cache
 func (b *baseRequest) GetNumberOfCachedPromptTokens() int {
@@ -355,6 +417,11 @@ func (b *baseRequest) GetN() int {
 // GetRawN returns nil for non-completions requests that don't support the n parameter.
 func (b *baseRequest) GetRawN() *int {
 	return nil
+}
+
+// GetReturnTokenIDs returns false for requests that don't support return_token_ids.
+func (b *baseRequest) GetReturnTokenIDs() bool {
+	return false
 }
 
 // SetIgnoreEOS sets the value of IgnoreEOS
@@ -382,6 +449,16 @@ func (b *baseRequest) CacheThresholdFinishReason() bool {
 // SetCacheThresholdFinishReason sets cacheThresholdFinishReason
 func (b *baseRequest) SetCacheThresholdFinishReason(value bool) {
 }
+
+// AcceptsStreamFailure returns false: a mid-stream failure is not injected
+// into this request
+func (b *baseRequest) AcceptsStreamFailure() bool {
+	return false
+}
+
+func (b *baseRequest) SetStreamFailure(*StreamFailure) {}
+
+func (b *baseRequest) StreamFailure() *StreamFailure { return nil }
 
 // TokenizedPrompt returns the tokenized prompt
 func (b *baseRequest) TokenizedPrompt() *Tokenized {
@@ -417,6 +494,7 @@ func (b *baseRequest) SetSendImage(bool)                   {}
 func (b *baseRequest) SendImage() bool                     { return false }
 func (b *baseRequest) SetReasoningPercentageOverride(*int) {}
 func (b *baseRequest) ReasoningPercentageOverride() *int   { return nil }
+func (b *baseRequest) SetUsesForwardedPromptTokenIDs(bool) {}
 
 func (b *baseCompletionsRequest) IncludeUsage() bool {
 	return !b.Stream || (b.StreamOptions != nil && b.StreamOptions.IncludeUsage)
@@ -435,6 +513,11 @@ func (b *baseCompletionsRequest) GetRawN() *int {
 	return b.N
 }
 
+// GetReturnTokenIDs returns the value of return_token_ids.
+func (b *baseCompletionsRequest) GetReturnTokenIDs() bool {
+	return b.ReturnTokenIDs
+}
+
 // GetCacheHitThreshold returns the cache hit threshold value
 func (b *baseCompletionsRequest) GetCacheHitThreshold() *float64 {
 	return b.CacheHitThreshold
@@ -449,6 +532,20 @@ func (b *baseCompletionsRequest) CacheThresholdFinishReason() bool {
 // SetCacheThresholdFinishReason sets cacheThresholdFinishReason
 func (b *baseCompletionsRequest) SetCacheThresholdFinishReason(value bool) {
 	b.cacheThresholdFinishReason = value
+}
+
+// AcceptsStreamFailure returns true: a streamed chat or text completion can
+// fail mid-stream
+func (b *baseCompletionsRequest) AcceptsStreamFailure() bool {
+	return true
+}
+
+func (b *baseCompletionsRequest) SetStreamFailure(failure *StreamFailure) {
+	b.streamFailure = failure
+}
+
+func (b *baseCompletionsRequest) StreamFailure() *StreamFailure {
+	return b.streamFailure
 }
 
 // ChatCompletionsRequest defines structure of /chat/completions request
@@ -575,6 +672,9 @@ type baseTextCompletionsRequest struct {
 	// always return the logprob of the sampled token, so there may be up to
 	// logprobs+1 elements in the response.
 	Logprobs *int `json:"logprobs,omitempty"`
+
+	// Echo makes each choice's text start with the prompt.
+	Echo bool `json:"echo,omitempty"`
 }
 
 func (t *baseTextCompletionsRequest) GetMinTokens() *int64 {
@@ -1108,33 +1208,44 @@ func (req *ResponsesRequest) UnmarshalJSON(data []byte) error {
 
 // vLLM and SGLang use a nullable Pydantic bool for parallel_tool_calls.
 func unmarshalParallelToolCalls(data json.RawMessage) (*bool, error) {
+	if value, ok := PydanticBool(data); ok {
+		return value, nil
+	}
+	return nil, errors.New("parallel_tool_calls must be a boolean")
+}
+
+// PydanticBool reads data as a nullable Pydantic bool, the type vLLM and
+// SGLang give their boolean request fields: true and false, the strings
+// Pydantic reads as them in any case, and the numbers 1 and 0. The value is nil
+// when data is absent or null; ok is false when data is none of these.
+func PydanticBool(data json.RawMessage) (value *bool, ok bool) {
 	if len(data) == 0 || string(data) == nullString {
-		return nil, nil
+		return nil, true
 	}
 
-	var value bool
-	if err := json.Unmarshal(data, &value); err == nil {
-		return &value, nil
+	var b bool
+	if err := json.Unmarshal(data, &b); err == nil {
+		return &b, true
 	}
 
 	var text string
 	if err := json.Unmarshal(data, &text); err == nil {
 		switch strings.ToLower(text) {
 		case "0", "f", "false", "n", "no", "off":
-			return &value, nil
+			return &b, true
 		case "1", "t", "true", "y", "yes", "on":
-			value = true
-			return &value, nil
+			b = true
+			return &b, true
 		}
 	} else {
 		var number float64
 		if err := json.Unmarshal(data, &number); err == nil && (number == 0 || number == 1) {
-			value = number == 1
-			return &value, nil
+			b = number == 1
+			return &b, true
 		}
 	}
 
-	return nil, errors.New("parallel_tool_calls must be a boolean")
+	return nil, false
 }
 
 // unmarshalInputItem dispatches a single Responses input array element by its type field.
@@ -1315,6 +1426,7 @@ type GenerateRequest struct {
 	Features       *EncodeMMFeatures     `json:"features"`
 	ContentParts   []GenerateContentPart `json:"content_parts"`
 	StreamOptions  *StreamOptions        `json:"stream_options,omitempty"`
+	ReturnTokenIDs bool                  `json:"return_token_ids,omitempty"`
 }
 
 type GenerateContentPart struct {
@@ -1372,6 +1484,10 @@ func (g *GenerateRequest) GetMinTokens() *int64 {
 
 func (g *GenerateRequest) GetLogprobs() *int {
 	return nil
+}
+
+func (g *GenerateRequest) GetReturnTokenIDs() bool {
+	return g.ReturnTokenIDs
 }
 
 // Anthropic Messages API

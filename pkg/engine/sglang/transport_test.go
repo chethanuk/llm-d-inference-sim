@@ -23,6 +23,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/llm-d/llm-d-inference-sim/pkg/api"
+	"github.com/llm-d/llm-d-inference-sim/pkg/common"
 )
 
 // sglang frames an error by three separate helpers, one per API family, and no
@@ -151,6 +152,13 @@ var _ = Describe("choice decoration", func() {
 	})
 })
 
+var _ = Describe("forwarded prompt token ids", func() {
+	It("should be ignored, since sglang has no kv_transfer_params", func() {
+		Expect(New().ForwardedPromptTokenIDs(&common.Configuration{})).To(BeFalse())
+		Expect(New().ForwardedPromptTokenIDs(&common.Configuration{EnablePromptTokenIDs: true})).To(BeFalse())
+	})
+})
+
 // sglang's count_tokens response carries input_tokens alone.
 var _ = Describe("messages count_tokens decoration", func() {
 	It("should leave the response unchanged", func() {
@@ -177,4 +185,24 @@ var _ = Describe("tokenize response decoration", func() {
 		Expect(New().DecorateTokenizeResponse(resp, api.TokenizeRequest{ReturnTokenStrs: true},
 			[]string{"Hello ", "world"})).To(Equal(resp))
 	})
+})
+
+// sglang's chat completions return token ids in a different layout from vLLM's,
+// so the simulator leaves them off chat.
+var _ = Describe("chat return_token_ids", func() {
+	It("should be off", func() {
+		Expect(New().ChatReturnTokenIDs()).To(BeFalse())
+	})
+})
+
+// sglang does not read X-Request-Id.
+var _ = Describe("request ID header", func() {
+	DescribeTable("should be read without --enable-request-id-headers",
+		func(route api.ErrorRoute, expected bool) {
+			Expect(New().ReadsRequestIDHeader(route)).To(Equal(expected))
+		},
+		Entry("an OpenAI-shaped route", api.ErrorRouteDefault, false),
+		Entry("the Messages API", api.ErrorRouteMessages, false),
+		Entry("the Responses API", api.ErrorRouteResponses, false),
+	)
 })

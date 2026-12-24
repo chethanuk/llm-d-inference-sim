@@ -17,6 +17,7 @@ limitations under the License.
 package common
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -279,6 +280,8 @@ func ParseCommandParamsAndLoadConfig(eng Engine) (*Configuration, error) {
 	f.DurationVar(&config.Latencies.KVCacheTransferLatencyStdDev, "kv-cache-transfer-latency-std-dev", config.Latencies.KVCacheTransferLatencyStdDev, "Standard deviation for time for KV-cache transfer from a remote instance, e.g. 100ms")
 	f.DurationVar(&config.Latencies.KVCacheTransferTimePerToken, "kv-cache-transfer-time-per-token", config.Latencies.KVCacheTransferTimePerToken, "Time for KV-cache transfer per token from a remote instance, e.g. 100ms")
 	f.DurationVar(&config.Latencies.KVCacheTransferTimeStdDev, "kv-cache-transfer-time-std-dev", config.Latencies.KVCacheTransferTimeStdDev, "Standard deviation for time for KV-cache transfer per token from a remote instance, e.g. 100ms")
+	f.DurationVar(&config.KVLeaseDuration, "kv-lease-duration", config.KVLeaseDuration, "How long the KV blocks of a prefill stay readable by a decode request, e.g. 30s. Default is 0 (without limit)")
+	f.StringVar(&config.KVLeaseExpiredPolicy, "kv-lease-expired-policy", config.KVLeaseExpiredPolicy, "What a decode request gets when it arrives after the lease of its KV blocks has run out: fail - an internal server error; corrupt - a successful response with wrong tokens")
 	f.Int64Var(&config.Seed, "seed", config.Seed, "Random seed for operations (if not set, current Unix time in nanoseconds is used)")
 	f.Float64Var(&config.Latencies.TimeFactorUnderLoad, "time-factor-under-load", config.Latencies.TimeFactorUnderLoad, "Time factor under load (must be >= 1.0)")
 
@@ -294,6 +297,7 @@ func ParseCommandParamsAndLoadConfig(eng Engine) (*Configuration, error) {
 
 	f.IntVar(&config.DPSize, "data-parallel-size", config.DPSize, "Number of ranks to run")
 	f.IntVar(&config.Rank, "data-parallel-rank", config.Rank, "The rank when running each rank in a process. If set, data-parallel-size is ignored")
+	f.BoolVar(&config.DPSinglePort, "data-parallel-single-port", config.DPSinglePort, "Serve all data-parallel-size ranks on port, picking each request's rank from its x-data-parallel-rank header")
 
 	f.StringVar(&config.Dataset.DatasetPath, "dataset-path", config.Dataset.DatasetPath, "Local path to the sqlite db file for response generation from a dataset")
 	f.StringVar(&config.Dataset.DatasetURL, "dataset-url", config.Dataset.DatasetURL, "URL to download the sqlite db file for response generation from a dataset")
@@ -328,6 +332,19 @@ func ParseCommandParamsAndLoadConfig(eng Engine) (*Configuration, error) {
 	f.Var(&dummyFailureTypes, "failure-types", failureTypesDescription)
 	f.Lookup("failure-types").NoOptDefVal = dummy
 	f.Lookup("failure-types").DefValue = ""
+
+	f.IntVar(&config.StreamFailureInjectionRate, "stream-failure-injection-rate", config.StreamFailureInjectionRate,
+		"Probability (0-100) that a streamed chat or text completion fails mid-stream")
+	streamFailureTypes := GetParamValueFromArgs("stream-failure-types")
+	var dummyStreamFailureTypes multiString
+	f.Var(&dummyStreamFailureTypes, "stream-failure-types",
+		"List of mid-stream failure types to inject ("+strings.Join(ValidStreamFailureTypes, ", ")+")")
+	f.Lookup("stream-failure-types").NoOptDefVal = dummy
+	f.Lookup("stream-failure-types").DefValue = ""
+	f.IntVar(&config.StreamFailureAfterTokens, "stream-failure-after-tokens", config.StreamFailureAfterTokens,
+		"Number of tokens a choice streams before it fails mid-stream")
+	f.IntVar(&config.StreamFailureAfterTokensMax, "stream-failure-after-tokens-max", config.StreamFailureAfterTokensMax,
+		"If not 0, the number of tokens before a mid-stream failure is drawn from stream-failure-after-tokens to this value")
 
 	f.StringVar(&config.SSL.SSLCertFile, "ssl-certfile", config.SSL.SSLCertFile, "Path to SSL certificate file for HTTPS (optional)")
 	f.StringVar(&config.SSL.SSLKeyFile, "ssl-keyfile", config.SSL.SSLKeyFile, "Path to SSL private key file for HTTPS (optional)")
@@ -428,9 +445,17 @@ func ParseCommandParamsAndLoadConfig(eng Engine) (*Configuration, error) {
 	if failureTypes != nil {
 		config.FailureTypes = failureTypes
 	}
+	if streamFailureTypes != nil {
+		config.StreamFailureTypes = streamFailureTypes
+	}
 
 	eng.ApplyEnv(config, f.Changed)
 
+	// Checked here rather than in validate: each rank of a single-port
+	// configuration runs with its own rank set.
+	if config.DPSinglePort && config.Rank >= 0 {
+		return nil, errors.New("data-parallel-single-port cannot be used with data-parallel-rank")
+	}
 	if err := config.validate(); err != nil {
 		return nil, err
 	}

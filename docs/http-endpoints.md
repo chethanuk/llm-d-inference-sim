@@ -49,6 +49,7 @@ Structure of requests/responses
           - include_usage
         - ignore_eos
         - cache_hit_threshold
+        - return_token_ids
         - kv_transfer_params
           - do_remote_decode
           - do_remote_prefill
@@ -57,6 +58,8 @@ Structure of requests/responses
           - remote_host
           - remote_port
           - tp_size
+          - prompt_token_ids (vllm only, with `--enable-prompt-token-ids`; used as the prompt instead of the rendered `messages`; see [configuration](configuration.md#forwarded-prompt-token-ids). Ignored, without being checked, when `echo` or `return_prompt_text` is true or a message carries media. Otherwise anything other than a non-empty list of non-negative integers, or an id above 4294967295, is rejected with `400 Bad Request`; vLLM also rejects ids outside the model's vocabulary, which the simulator does not check. A forwarded prompt longer than `max-model-len` gets vLLM's `Input length (N) exceeds model's maximum context length (M).`, and one exactly as long gets vLLM's `max_tokens must be at least 1, got 0.`)
+          - remote_blocks_expiry_unix_ms
     - **response**
         - id
         - created
@@ -91,6 +94,11 @@ Structure of requests/responses
               - logprob
               - bytes
               - top_logprobs
+          - token_ids (vllm only, present when `return_token_ids` is set; in a stream, each chunk carries
+            its own tokens; for a tool call, the tokens of its arguments, while usage also counts three
+            tokens per call for its name, id and type)
+        - prompt_token_ids (vllm only, present when `return_token_ids` is set; in a stream, only in each
+          choice's first chunk)
         - usage
           - prompt_tokens
           - completion_tokens
@@ -108,6 +116,7 @@ Structure of requests/responses
           - remote_host
           - remote_port
           - tp_size
+          - remote_blocks_expiry_unix_ms
         - ec_transfer_params (map keyed by mm hash)
             - peer_host
             - peer_port
@@ -125,7 +134,9 @@ Structure of requests/responses
           - include_usage
         - ignore_eos
         - logprobs
+        - echo (string prompts only)
         - cache_hit_threshold
+        - return_token_ids
         - kv_transfer_params
           - do_remote_decode
           - do_remote_prefill
@@ -134,6 +145,7 @@ Structure of requests/responses
           - remote_host
           - remote_port
           - tp_size
+          - remote_blocks_expiry_unix_ms
     - **response**
         - id
         - created
@@ -148,6 +160,9 @@ Structure of requests/responses
             - token_logprobs
             - top_logprobs
             - text_offset
+          - prompt_token_ids (present when `return_token_ids` is set; in a stream, only in the choice's
+            first chunk)
+          - token_ids (present when `return_token_ids` is set; in a stream, each chunk carries its own tokens)
         - usage
         - object
         - kv_transfer_params
@@ -158,6 +173,7 @@ Structure of requests/responses
           - remote_host
           - remote_port
           - tp_size
+          - remote_blocks_expiry_unix_ms
 - `/v1/audio/speech`
     - **request**
         - input (required — text to synthesize)
@@ -197,7 +213,7 @@ Structure of requests/responses
             - owned_by
             - root
             - parent
-            - max_model_len
+            - max_model_len (null for a LoRA adapter)
 - `/v1/embeddings`
     - **request**
         - model (optional; when set, must be a served model name or a loaded LoRA adapter, otherwise the request is rejected with `404 Not Found`)
@@ -249,6 +265,7 @@ Structure of requests/responses
           - remote_host
           - remote_port
           - tp_size
+          - remote_blocks_expiry_unix_ms
     - **response**
         - id
         - type
@@ -273,6 +290,7 @@ Structure of requests/responses
           - remote_host
           - remote_port
           - tp_size
+          - remote_blocks_expiry_unix_ms
         - ec_transfer_params (map keyed by mm hash; non-streaming response only)
             - peer_host
             - peer_port
@@ -301,6 +319,7 @@ Structure of requests/responses
     - **request** — same shape as `/v1/chat/completions`. `tool_choice` (against `tools`), `n`, `max_tokens`/`max_completion_tokens` and `min_tokens` are checked as on `/v1/chat/completions`, before the request is rendered or sent to the render service, so an invalid value gets the same `400 Bad Request` with either tokenizer. After rendering, the prompt length is checked against `--max-model-len` and `min_tokens` against the tokens left for the response, as on `/v1/chat/completions`. Of the other fields, only `model` and `messages` are inspected
         - model
         - messages (same structure as `/v1/chat/completions`, including `image_url`, `audio_url`, `input_audio`, and `video_url` content blocks)
+        - kv_transfer_params (not read; with `--enable-prompt-token-ids`, vLLM's render route uses `prompt_token_ids` as `/v1/chat/completions` does)
     - **response** — single JSON object
         - token_ids
         - features (present only when at least one message contains an `image_url`, `audio_url`, `input_audio`, or `video_url` block)
@@ -380,6 +399,7 @@ Structure of requests/responses
           - remote_host
           - remote_port
           - tp_size
+          - remote_blocks_expiry_unix_ms
     - **response**
         - id
         - model
@@ -422,6 +442,7 @@ Structure of requests/responses
           - remote_host
           - remote_port
           - tp_size
+          - remote_blocks_expiry_unix_ms
         - ec_transfer_params (map keyed by mm hash; final response/event only)
             - peer_host
             - peer_port
@@ -447,6 +468,7 @@ Structure of requests/responses
             - url
             - uuid (the item's mm hash; when absent, the hash the simulated tokenizer's render gives the URL)
         - ignore_eos (same as `sampling_params.ignore_eos`)
+        - return_token_ids
         - kv_transfer_params
           - do_remote_decode
           - do_remote_prefill
@@ -455,15 +477,21 @@ Structure of requests/responses
           - remote_host
           - remote_port
           - tp_size
+          - remote_blocks_expiry_unix_ms
     - **response**
         - id
+        - created
         - model
         - object
         - request_id
+        - prompt_token_ids (present when `return_token_ids` is set; `null` in non-streaming responses when unset or `false`; in a stream, only in the first chunk and omitted otherwise)
+        - mm_placeholders (map from modality to placeholder regions `{offset, length}`)
+        - mm_hashes (map from modality to media hash strings)
         - choices
             - index
             - finish_reason
             - token_ids
+        - usage
         - kv_transfer_params
           - do_remote_decode
           - do_remote_prefill
@@ -472,12 +500,15 @@ Structure of requests/responses
           - remote_host
           - remote_port
           - tp_size
+          - remote_blocks_expiry_unix_ms
         - ec_transfer_params (map keyed by `features.mm_hashes` or `content_parts` uuid)
             - peer_host
             - peer_port
             - size_bytes
             - nixl_agent_metadata_b64
             - metadata (placeholder metadata of the item, e.g. `image_grid_thw`; see [Render endpoints](#render-endpoints))
+
+    With `return_token_ids: true`, the simulated tokenizer supplies `mm_placeholders` and `mm_hashes` for media `content_parts` (see [Render endpoints](#render-endpoints)). Streams include these maps only in the first chunk. When metadata is unavailable or `return_token_ids` is omitted or `false`, non-streaming responses return both fields as `null` and streams omit them from every chunk, matching vLLM.
 
 - `/v1/systemone` with `--engine vllm`
     - **request**
@@ -633,6 +664,7 @@ The `finish_reason` field in choices may be one of:
 - `length` — generation stopped because the `max_tokens` / `max_completion_tokens` limit was reached.
 - `tool_calls` — generation produced tool calls (chat completions only).
 - `remote_decode` — used when `kv_transfer_params.do_remote_decode` is set; signals that decode is to be performed on a remote pod.
+- `abort` — a [mid-stream failure](configuration.md#failure-injection) of type `abort` ended the streamed choice.
 - `cache_threshold` — the request's effective KV-cache hit rate fell below `cache_hit_threshold` (or the global `global-cache-hit-threshold`), or the `X-Cache-Threshold-Finish-Reason: true` header was set. See [KV Cache Guide](kv-cache.md).
 
 ### `/v1/completions` prompt forms
@@ -650,6 +682,7 @@ Notes:
 
 - An empty top-level array (`[]`), an empty string element (`""`), or an empty token-id element (`[]` inside the outer array) are rejected with `400 Bad Request`.
 - For pre-tokenized prompts, `prompt_tokens` in the usage equals the number of input ids — the tokenizer is never invoked on the prompt.
+- With `echo: true`, a string prompt is prepended to the text of each choice, and the usage is unchanged. A token-id prompt is not echoed, and `logprobs` do not cover the echoed prompt. `text_offset` is relative to the generated text, not to the returned text that starts with the prompt.
 - In `--mode echo`, a token-id prompt is replayed back to the client as the comma-separated decimal of the ids (e.g. `[1,2,3]` → `"1,2,3"`); a string prompt is replayed verbatim.
 
 For full details on the expected API behavior and specification, please refer to the [vLLM OpenAI Compatibility Documentation](https://docs.vllm.ai/en/stable/getting_started/quickstart.html#openai-completions-api-with-vllm).
@@ -679,7 +712,7 @@ For everything else, behavior depends on the active tokenizer (selected automati
 | video | `<\|video_pad\|>` | 32 | `{"video_grid_thw": [2, 8, 8]}` |
 | audio | `<\|audio_pad\|>` | 16 | `{"audio_num_tokens": [16]}` |
 
-`/inference/v1/generate` with `content_parts` expects each item's run collapsed to one pad token, as a disaggregation coordinator sends it with `mm_payload: none`. With the simulated tokenizer the simulator expands each collapsed token back to its run, so prompt token counts and KV-cache blocks match the rendered prompt. With the HuggingFace tokenizer the token IDs are used as sent.
+`/inference/v1/generate` with `content_parts` expects each item's run collapsed to one pad token, as a disaggregation coordinator sends it with `mm_payload: none`. With the simulated tokenizer the simulator expands each collapsed token back to its run and builds the corresponding multimodal metadata, so prompt token counts, KV-cache blocks, and `return_token_ids` fields (`prompt_token_ids`, `mm_placeholders`, `mm_hashes`) match the rendered prompt. With the HuggingFace tokenizer (`--render-url`), the simulator passes through pre-tokenized `token_ids` without generating multimodal metadata. When requested, `prompt_token_ids` echoes the input `token_ids` as sent.
 
 ### Derender endpoints
 
