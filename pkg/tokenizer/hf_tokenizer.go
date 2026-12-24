@@ -193,6 +193,17 @@ func (hft *HFTokenizer) Detokenize(tokenIDs []uint32) (string, error) {
 	return hft.renderClient.derender(payload)
 }
 
+// DetokenizePrompt forwards the ids to the render service's /detokenize, which
+// keeps special tokens.
+func (hft *HFTokenizer) DetokenizePrompt(tokenIDs []uint32) (string, error) {
+	// LoRA adapters share the base model's tokenizer, so the base model is always sent
+	payload, err := json.Marshal(detokenizeRenderRequest{Model: hft.baseModel, Tokens: tokenIDs})
+	if err != nil {
+		return "", err
+	}
+	return hft.renderClient.detokenize(payload)
+}
+
 // Tokenize forwards the request to the render service's /tokenize endpoint,
 // so the token IDs and strings are the model's own. A render service older
 // than minTokenizeVersion renders the request instead.
@@ -277,6 +288,11 @@ type tokenizeRenderRequest struct {
 	Prompt          *string        `json:"prompt,omitempty"`
 	Messages        *[]api.Message `json:"messages,omitempty"`
 	ReturnTokenStrs bool           `json:"return_token_strs,omitempty"`
+}
+
+type detokenizeRenderRequest struct {
+	Model  string   `json:"model"`
+	Tokens []uint32 `json:"tokens"`
 }
 
 func (hft *HFTokenizer) renderRequest(req api.RenderRequest, plainText string) ([]uint32, []string, *api.RenderMMFeatures, error) {

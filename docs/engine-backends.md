@@ -37,7 +37,7 @@ publisher keeps vLLM mode's defaults. The other KV-cache settings have no SGLang
 
 It does not serve the render endpoints (`/v1/completions/render`, `/v1/chat/completions/render`,
 `/v1/responses/render`, `/v1/messages/render`) or the derender endpoints (`/v1/completions/derender`,
-`/v1/chat/completions/derender`), which SGLang does not have. `/tokenize` and `/v1/messages/count_tokens`
+`/v1/chat/completions/derender`), which SGLang does not have, or `/detokenize`, whose SGLang request shape differs. `/tokenize` and `/v1/messages/count_tokens`
 are served.
 
 `/v1/embeddings` rejects an input over SGLang's input length limit, as SGLang does without
