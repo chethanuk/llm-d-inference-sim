@@ -29,6 +29,7 @@ jobs:
               - go.mod
               - go.sum
               - .golangci.yml
+              - helm/**
               - .github/workflows/**
   lint-and-test:
     needs: check-changes
@@ -64,6 +65,11 @@ jobs:
       - name: Run make build
         shell: bash
         run: make build
+
+      # The Helm chart spec skips when helm is missing.
+      - name: Check that helm is installed
+        shell: bash
+        run: make check-helm
 
       - name: Run make test
         shell: bash
