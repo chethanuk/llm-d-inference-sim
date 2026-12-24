@@ -1625,6 +1625,16 @@ var _ = Describe("unclaimed YAML keys", func() {
 		Expect(err).To(MatchError(ContainSubstring("the 'vllm' engine does not recognize")))
 		Expect(err.Error()).To(ContainSubstring("max-num-seq, prot"))
 	})
+
+	DescribeTable("rejects a misspelled key inside a block this engine claims",
+		func(body, expectedKey string) {
+			_, err := createSimConfig([]string{"cmd", "--config", writeConfig("model: test-model\n" + body)})
+			Expect(err).To(MatchError(HaveSuffix("configuration key(s): " + expectedKey)))
+		},
+		Entry("lora", "lora:\n  max-lora: 2\n", "lora.max-lora"),
+		Entry("kvcache", "kvcache:\n  blok-size: 16\n", "kvcache.blok-size"),
+		Entry("fake-metrics", "fake-metrics:\n  running-request: 5\n", "fake-metrics.running-request"),
+	)
 })
 
 var _ = Describe("Setting names", func() {
