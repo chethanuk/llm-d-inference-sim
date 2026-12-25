@@ -1,0 +1,101 @@
+diff --git a/docs/configuration.md b/docs/configuration.md
+index a2c5212..a7e713d 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -118,7 +118,7 @@ For a detailed explanation of how the simulator models inference time and what e
+ ### Tools 
+ Command-line flag names are as listed below. In a YAML config file, these settings may be nested under a top-level `tool-calls:` key using the same key names; the old flat top-level keys are still accepted for backward compatibility.
+ 
+-A parameter without an `enum` whose schema sets `minimum`, `maximum`, `exclusiveMinimum` or `exclusiveMaximum` uses that bound instead of the integer or number setting for the same side. If the setting for the other side contradicts it, the value is the closest one the schema allows. If no value satisfies the bounds of a parameter that is being generated, the request fails with status 400. The same applies to a `response_format` of type `json_schema`.
++A parameter without an `enum` whose schema sets `minimum`, `maximum`, `exclusiveMinimum` or `exclusiveMaximum` uses that bound instead of the integer or number setting for the same side. If the setting for the other side contradicts it, the value is the closest one the schema allows. Integer bounds above 2^53 are rounded to the nearest 64-bit floating-point number. If no value satisfies the bounds of a parameter that is being generated, the request fails with status 400. The same applies to a `response_format` of type `json_schema`.
+ 
+ - `max-tool-call-integer-param`: the maximum possible value of integer parameters in a tool call, optional, defaults to 100
+ - `min-tool-call-integer-param`: the minimum possible value of integer parameters in a tool call, optional, defaults to 0
+diff --git a/pkg/endpoint/tools_arg_generator_test.go b/pkg/endpoint/tools_arg_generator_test.go
+index 0ad0967..b987fc7 100644
+--- a/pkg/endpoint/tools_arg_generator_test.go
++++ b/pkg/endpoint/tools_arg_generator_test.go
+@@ -119,6 +119,10 @@ var _ = Describe("createArgument with under-specified schemas", func() {
+ 		Entry("integer with maximum inside the configured range", `{"type": "integer", "maximum": 1}`, 0.0, 1.0),
+ 		Entry("integer with minimum above the configured maximum", `{"type": "integer", "minimum": 20}`, 20.0, 20.0),
+ 		Entry("integer with maximum below the configured minimum", `{"type": "integer", "maximum": -20}`, -20.0, -20.0),
++		Entry("integer with exclusive minimum above the configured maximum",
++			`{"type": "integer", "exclusiveMinimum": 20}`, 21.0, 21.0),
++		Entry("integer with exclusive maximum below the configured minimum",
++			`{"type": "integer", "exclusiveMaximum": -20}`, -21.0, -21.0),
+ 		Entry("integer with fractional bounds", `{"type": "integer", "minimum": 19.5, "maximum": 21.5}`, 20.0, 21.0),
+ 		Entry("integer with exclusive bounds",
+ 			`{"type": "integer", "exclusiveMinimum": 19, "exclusiveMaximum": 21}`, 20.0, 20.0),
+@@ -154,6 +158,10 @@ var _ = Describe("createArgument with under-specified schemas", func() {
+ 		Entry("number with a negative range", `{"type": "number", "minimum": -20.6, "maximum": -20.5}`, -20.6, -20.5),
+ 		Entry("number with minimum above the configured maximum", `{"type": "number", "minimum": 20.5}`, 20.5, 20.5),
+ 		Entry("number with maximum below the configured minimum", `{"type": "number", "maximum": -20.5}`, -20.5, -20.5),
++		Entry("number with exclusive minimum above the configured maximum",
++			`{"type": "number", "exclusiveMinimum": 20.5}`, math.Nextafter(20.5, 21), math.Nextafter(20.5, 21)),
++		Entry("number with exclusive maximum below the configured minimum",
++			`{"type": "number", "exclusiveMaximum": -20.5}`, math.Nextafter(-20.5, -21), math.Nextafter(-20.5, -21)),
+ 		// One float64 lies strictly between these bounds.
+ 		Entry("number with exclusive bounds",
+ 			`{"type": "number", "exclusiveMinimum": 32, "exclusiveMaximum": 32.000000000000014}`,
+@@ -168,6 +176,8 @@ var _ = Describe("createArgument with under-specified schemas", func() {
+ 			`{"type": "number", "minimum": -2.9937604643020797e292, "maximum": 1.7976931348623157e308}`,
+ 			-2.9937604643020797e292, math.MaxFloat64),
+ 		Entry("nullable integer", `{"type": ["null", "integer"], "minimum": 20, "maximum": 21}`, 20.0, 21.0),
++		Entry("enum with bounds that no number satisfies",
++			`{"type": "integer", "enum": [20], "minimum": 3, "maximum": 1}`, 20.0, 20.0),
+ 	)
+ 
+ 	DescribeTable("rejects bounds that no number satisfies",
+@@ -222,10 +232,12 @@ var _ = Describe("createArgument with under-specified schemas", func() {
+ 
+ 	// Drawing the value above the maximum is too unlikely to show in a sample, so this checks the range.
+ 	It("keeps the maximum when the range is the negative int64 values", func() {
+-		_, high, err := integerRange(map[string]any{"minimum": float64(math.MinInt64), "maximum": -1.0}, 0, 10)
++		low, high, err := integerRange(map[string]any{"minimum": float64(math.MinInt64), "maximum": -1.0}, 0, 10)
+ 
+ 		Expect(err).NotTo(HaveOccurred())
+ 		Expect(high).To(Equal(-1))
++		Expect(low).To(BeNumerically("<", high))
++		Expect(high - low).To(And(BeNumerically(">", 0), BeNumerically("<", math.MaxInt)))
+ 	})
+ 
+ 	It("ignores bounds that are not numbers", func() {
+diff --git a/pkg/tests/tools_test.go b/pkg/tests/tools_test.go
+index 0bdb813..3372e20 100644
+--- a/pkg/tests/tools_test.go
++++ b/pkg/tests/tools_test.go
+@@ -20,6 +20,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"net/http"
+ 	"strconv"
+ 	"strings"
+@@ -810,17 +811,22 @@ var _ = Describe("Simulator for request with tools", Ordered, forEachEngine(func
+ 			client, err := startServer(context.TODO(), common.ModeRandom)
+ 			Expect(err).NotTo(HaveOccurred())
+ 
+-			post := func(schema string) int {
++			post := func(schema string) (int, string) {
+ 				body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],` +
+ 					fmt.Sprintf(fields, schema) + `}`
+ 				resp, err := client.Post("http://localhost/v1/chat/completions", "application/json", strings.NewReader(body))
+ 				Expect(err).NotTo(HaveOccurred())
++				respBody, err := io.ReadAll(resp.Body)
++				Expect(err).NotTo(HaveOccurred())
+ 				Expect(resp.Body.Close()).To(Succeed())
+-				return resp.StatusCode
++				return resp.StatusCode, string(respBody)
+ 			}
+ 			schema := `{"type":"object","properties":{"count":{"type":"integer","minimum":3,"maximum":%d}},"required":["count"]}`
+-			Expect(post(fmt.Sprintf(schema, 1))).To(Equal(http.StatusBadRequest))
+-			Expect(post(fmt.Sprintf(schema, 3))).To(Equal(http.StatusOK))
++			status, body := post(fmt.Sprintf(schema, 1))
++			Expect(status).To(Equal(http.StatusBadRequest))
++			Expect(body).To(ContainSubstring("no value is within the schema's bounds"))
++			status, body = post(fmt.Sprintf(schema, 3))
++			Expect(status).To(Equal(http.StatusOK), body)
+ 		},
+ 		Entry("tool arguments",
+ 			`"tool_choice":"required","tools":[{"type":"function","function":{"name":"record","parameters":%s}}]`),

@@ -1,0 +1,26 @@
+diff --git a/pkg/endpoint/tools_arg_generator_test.go b/pkg/endpoint/tools_arg_generator_test.go
+index 717d67c..eace179 100644
+--- a/pkg/endpoint/tools_arg_generator_test.go
++++ b/pkg/endpoint/tools_arg_generator_test.go
+@@ -137,6 +137,8 @@ var _ = Describe("createArgument with under-specified schemas", func() {
+ 			float64(math.MinInt64), float64(math.MaxInt64)),
+ 		Entry("integer with the largest int64 as maximum",
+ 			`{"type": "integer", "minimum": 20, "maximum": 9223372036854775807}`, 20.0, float64(math.MaxInt64)),
++		Entry("integer from 0 to the largest int64",
++			`{"type": "integer", "minimum": 0, "maximum": 9223372036854775807}`, 0, float64(math.MaxInt64)),
+ 		Entry("integer with bounds wider than int64",
+ 			`{"type": "integer", "minimum": -1e300, "maximum": 1e300}`, float64(math.MinInt64), float64(math.MaxInt64)),
+ 		// 2^53 is the first integer whose successor is not a float64.
+diff --git a/pkg/endpoint/tools_utils.go b/pkg/endpoint/tools_utils.go
+index a729e55..5b332a1 100644
+--- a/pkg/endpoint/tools_utils.go
++++ b/pkg/endpoint/tools_utils.go
+@@ -444,7 +444,7 @@ func integerRange(schema map[string]any, low, high int) (int, int, error) {
+ 	}
+ 	// RandomInt computes high - low + 1, which must not overflow. A range that wide contains 0,
+ 	// so its halves stay inside it.
+-	if span := high - low; span < 0 || span == math.MaxInt {
++	if span := high - low; span < 0 {
+ 		low, high = low/2, high/2
+ 	}
+ 	return low, high, nil

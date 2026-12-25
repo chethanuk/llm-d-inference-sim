@@ -1,0 +1,158 @@
+diff --git a/pkg/communication/http.go b/pkg/communication/http.go
+index 6a016ca..27645c3 100644
+--- a/pkg/communication/http.go
++++ b/pkg/communication/http.go
+@@ -173,21 +173,25 @@ func (c *Communication) getRequestID(ctx *fasthttp.RequestCtx) string {
+ 	return c.runtime.GetRandom().GenerateUUIDString()
+ }
+ 
+-// requestIDMiddleware sets X-Request-Id on the responses whose handler did not.
+-// The ID it generates is not a seeded one: drawing on the seeded sequence would
+-// let a health probe change the IDs of the generation requests after it.
+ func requestIDMiddleware(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+ 	return func(ctx *fasthttp.RequestCtx) {
+ 		next(ctx)
+-		if len(ctx.Response.Header.Peek(RequestIDHeader)) > 0 {
+-			return
+-		}
+-		requestID := string(ctx.Request.Header.Peek(RequestIDHeader))
+-		if requestID == "" {
+-			requestID = uuid.NewString()
+-		}
+-		ctx.Response.Header.Set(RequestIDHeader, requestID)
++		ensureRequestIDHeader(ctx)
++	}
++}
++
++// ensureRequestIDHeader sets X-Request-Id on the response if it has none.
++// The ID it generates is not a seeded one: drawing on the seeded sequence would
++// let a health probe change the IDs of the generation requests after it.
++func ensureRequestIDHeader(ctx *fasthttp.RequestCtx) {
++	if len(ctx.Response.Header.Peek(RequestIDHeader)) > 0 {
++		return
++	}
++	requestID := string(ctx.Request.Header.Peek(RequestIDHeader))
++	if requestID == "" {
++		requestID = uuid.NewString()
+ 	}
++	ctx.Response.Header.Set(RequestIDHeader, requestID)
+ }
+ 
+ // HandleChatCompletions http handler for /v1/chat/completions
+@@ -423,7 +427,7 @@ func (c *Communication) handleHTTP(req endpoint.Request, respBuilder responseBui
+ 	requestID := c.getRequestID(ctx)
+ 	req.SetRequestID(requestID)
+ 	if c.runtime.Config().EnableRequestIDHeaders {
+-		// errors sent from here on carry the ID the request is logged under
++		// errors sent from here on carry the request's own ID
+ 		ctx.Response.Header.Set(RequestIDHeader, requestID)
+ 	}
+ 
+@@ -1051,8 +1055,12 @@ func (c *Communication) HandleModels(ctx *fasthttp.RequestCtx) {
+ 	ctx.Response.SetBody(data)
+ }
+ 
+-func (c *Communication) HandleError(_ *fasthttp.RequestCtx, err error) {
++// HandleError handles a request the server rejected before it reached a handler
++func (c *Communication) HandleError(ctx *fasthttp.RequestCtx, err error) {
+ 	c.logger.Error(err, "simulator server error")
++	if c.runtime.Config().EnableRequestIDHeaders {
++		ensureRequestIDHeader(ctx)
++	}
+ }
+ 
+ // HandleHealth http handler for /health
+diff --git a/pkg/tests/http_server_test.go b/pkg/tests/http_server_test.go
+index 3dc00ce..a857ef2 100644
+--- a/pkg/tests/http_server_test.go
++++ b/pkg/tests/http_server_test.go
+@@ -17,6 +17,7 @@ limitations under the License.
+ package tests
+ 
+ import (
++	"bufio"
+ 	"bytes"
+ 	"context"
+ 	"encoding/json"
+@@ -615,9 +616,44 @@ var _ = Describe("Server", forEachEngine(func() {
+ 			Entry("wrong method", "GET", "/v1/completions", "", nil, http.StatusMethodNotAllowed),
+ 		)
+ 
++		DescribeTable("is on the response to a request over the body limit",
++			func(enabled bool) {
++				client, err := startServerWithArgs(context.TODO(), []string{"cmd", "--model", common.TestModelName,
++					"--max-request-body-size-mb", "1", fmt.Sprintf("--enable-request-id-headers=%t", enabled)})
++				Expect(err).NotTo(HaveOccurred())
++
++				for _, clientID := range []string{"client-id", ""} {
++					conn, err := client.Transport.(*http.Transport).DialContext(context.TODO(), "", "")
++					Expect(err).NotTo(HaveOccurred())
++					// the body is never sent: the server answers on its declared length
++					_, err = fmt.Fprintf(conn, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n%s: %s\r\nContent-Length: %d\r\n\r\n",
++						communication.RequestIDHeader, clientID, 2*1024*1024)
++					Expect(err).NotTo(HaveOccurred())
++					resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
++					Expect(err).NotTo(HaveOccurred())
++					Expect(resp.Body.Close()).To(Succeed())
++					Expect(conn.Close()).To(Succeed())
++
++					ids := resp.Header.Values(communication.RequestIDHeader)
++					switch {
++					case !enabled:
++						Expect(ids).To(BeEmpty())
++					case clientID != "":
++						Expect(ids).To(Equal([]string{clientID}))
++					default:
++						Expect(ids).To(HaveLen(1))
++						Expect(uuid.Validate(ids[0])).To(Succeed())
++					}
++				}
++			},
++			Entry("when enabled", true),
++			Entry("not when disabled", false),
++		)
++
+ 		It("is on an error from the shared data-parallel port", func() {
+-			client, _, err := startSinglePortDataParallelServer(context.TODO(), []string{"cmd", "--model", common.TestModelName,
+-				"--data-parallel-size", "3", "--data-parallel-single-port", "--enable-request-id-headers"})
++			client, _, err := startSinglePortDataParallelServer(context.TODO(), []string{"cmd", "--engine", currentEngine,
++				"--model", common.TestModelName, "--data-parallel-size", "3", "--data-parallel-single-port",
++				"--enable-request-id-headers"})
+ 			Expect(err).NotTo(HaveOccurred())
+ 
+ 			resp := send(client, "POST", "/v1/completions", completion, map[string]string{
+@@ -636,22 +672,27 @@ var _ = Describe("Server", forEachEngine(func() {
+ 				Expect(err).NotTo(HaveOccurred())
+ 				return client
+ 			}
+-			requestID := func(client *http.Client, method, path string, headers map[string]string) string {
++			requestID := func(client *http.Client, method, path string, headers map[string]string, status int) string {
+ 				resp := send(client, method, path, completion, headers)
+ 				Expect(resp.Body.Close()).To(Succeed())
++				Expect(resp.StatusCode).To(Equal(status))
+ 				return resp.Header.Get(communication.RequestIDHeader)
+ 			}
+ 
+ 			client := start()
+-			first := requestID(client, "POST", "/v1/completions", nil)
+-			second := requestID(client, "POST", "/v1/completions", nil)
++			first := requestID(client, "POST", "/v1/completions", nil, http.StatusOK)
++			second := requestID(client, "POST", "/v1/completions", nil, http.StatusOK)
+ 
+ 			client = start()
+-			Expect(requestID(client, "GET", "/health", nil)).NotTo(BeElementOf("", first, second))
+-			Expect(requestID(client, "GET", "/no-such-path", nil)).NotTo(BeElementOf("", first, second))
++			ids := []string{"", first, second,
++				requestID(client, "GET", "/health", nil, http.StatusOK),
++				requestID(client, "GET", "/health", nil, http.StatusOK),
++				requestID(client, "GET", "/no-such-path", nil, http.StatusNotFound),
++			}
++			Expect(slices.Compact(slices.Sorted(slices.Values(ids)))).To(HaveLen(len(ids)), "IDs repeat: %v", ids)
+ 			Expect(requestID(client, "POST", "/v1/completions",
+-				map[string]string{communication.XReturnErrorHeader: "503"})).To(Equal(first))
+-			Expect(requestID(client, "POST", "/v1/completions", nil)).To(Equal(second))
++				map[string]string{communication.XReturnErrorHeader: "503"}, http.StatusServiceUnavailable)).To(Equal(first))
++			Expect(requestID(client, "POST", "/v1/completions", nil, http.StatusOK)).To(Equal(second))
+ 		})
+ 	})
+ 

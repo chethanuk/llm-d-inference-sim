@@ -1,0 +1,58 @@
+diff --git a/pkg/communication/http.go b/pkg/communication/http.go
+index 27645c3..db1d50d 100644
+--- a/pkg/communication/http.go
++++ b/pkg/communication/http.go
+@@ -32,7 +32,6 @@ import (
+ 	"time"
+ 
+ 	"github.com/buaazp/fasthttprouter"
+-	"github.com/google/uuid"
+ 	"github.com/prometheus/client_golang/prometheus/promhttp"
+ 	"github.com/valyala/fasthttp"
+ 	"github.com/valyala/fasthttp/fasthttpadaptor"
+@@ -91,7 +90,7 @@ func (c *Communication) startHTTPServer(ctx context.Context, listener net.Listen
+ 		handler = c.routes(transport)
+ 	}
+ 	if c.runtime.Config().EnableRequestIDHeaders {
+-		handler = requestIDMiddleware(handler)
++		handler = c.requestIDMiddleware(handler)
+ 	}
+ 	if c.runtime.Config().LogHTTP {
+ 		handler = c.logHTTPMiddleware(handler)
+@@ -173,23 +172,23 @@ func (c *Communication) getRequestID(ctx *fasthttp.RequestCtx) string {
+ 	return c.runtime.GetRandom().GenerateUUIDString()
+ }
+ 
+-func requestIDMiddleware(next fasthttp.RequestHandler) fasthttp.RequestHandler {
++func (c *Communication) requestIDMiddleware(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+ 	return func(ctx *fasthttp.RequestCtx) {
+ 		next(ctx)
+-		ensureRequestIDHeader(ctx)
++		c.ensureRequestIDHeader(ctx)
+ 	}
+ }
+ 
+ // ensureRequestIDHeader sets X-Request-Id on the response if it has none.
+ // The ID it generates is not a seeded one: drawing on the seeded sequence would
+ // let a health probe change the IDs of the generation requests after it.
+-func ensureRequestIDHeader(ctx *fasthttp.RequestCtx) {
++func (c *Communication) ensureRequestIDHeader(ctx *fasthttp.RequestCtx) {
+ 	if len(ctx.Response.Header.Peek(RequestIDHeader)) > 0 {
+ 		return
+ 	}
+ 	requestID := string(ctx.Request.Header.Peek(RequestIDHeader))
+ 	if requestID == "" {
+-		requestID = uuid.NewString()
++		requestID = c.runtime.GetRandom().GenerateUUIDString()
+ 	}
+ 	ctx.Response.Header.Set(RequestIDHeader, requestID)
+ }
+@@ -1059,7 +1058,7 @@ func (c *Communication) HandleModels(ctx *fasthttp.RequestCtx) {
+ func (c *Communication) HandleError(ctx *fasthttp.RequestCtx, err error) {
+ 	c.logger.Error(err, "simulator server error")
+ 	if c.runtime.Config().EnableRequestIDHeaders {
+-		ensureRequestIDHeader(ctx)
++		c.ensureRequestIDHeader(ctx)
+ 	}
+ }
+ 

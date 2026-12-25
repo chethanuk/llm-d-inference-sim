@@ -1,0 +1,13 @@
+diff --git a/pkg/common/config.go b/pkg/common/config.go
+index 67038cc..91ffa46 100644
+--- a/pkg/common/config.go
++++ b/pkg/common/config.go
+@@ -729,7 +729,7 @@ func unknownYAMLKeys(block any, t reflect.Type, prefix string) []string {
+ 		} else {
+ 			// Without a space after its colon, "key:value" is all key; name only the key.
+ 			if name, _, found := strings.Cut(key, ":"); found {
+-				key = name + ":..."
++				_ = name
+ 			}
+ 			unknown = append(unknown, prefix+key)
+ 		}

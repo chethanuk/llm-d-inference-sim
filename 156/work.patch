@@ -1,0 +1,14 @@
+diff --git a/pkg/communication/http.go b/pkg/communication/http.go
+index 27645c3..6988211 100644
+--- a/pkg/communication/http.go
++++ b/pkg/communication/http.go
+@@ -1058,9 +1058,6 @@ func (c *Communication) HandleModels(ctx *fasthttp.RequestCtx) {
+ // HandleError handles a request the server rejected before it reached a handler
+ func (c *Communication) HandleError(ctx *fasthttp.RequestCtx, err error) {
+ 	c.logger.Error(err, "simulator server error")
+-	if c.runtime.Config().EnableRequestIDHeaders {
+-		ensureRequestIDHeader(ctx)
+-	}
+ }
+ 
+ // HandleHealth http handler for /health
