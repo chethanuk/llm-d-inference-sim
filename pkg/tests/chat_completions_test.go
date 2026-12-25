@@ -492,7 +492,7 @@ var _ = Describe("Simulator", forEachEngine(func() {
 		Entry(nil, common.ModeEcho, 3),
 	)
 
-	// Compare the captured vLLM opening delta; require role and empty content on SGLang.
+	// The simulator opens each choice with the captured vLLM delta in both engine modes.
 	DescribeTable("chat completions first stream chunk delta",
 		func(n int, stream bool) {
 			// First data frame of a streamed n=1 chat completion, captured from the vllm/vllm-openai:v0.34.0
@@ -539,7 +539,7 @@ var _ = Describe("Simulator", forEachEngine(func() {
 				return
 			}
 
-			checkFirstChunkStream(resp.Body, n, wantFirstDelta, currentEngine == "sglang", testUserMessage)
+			checkFirstChunkStream(resp.Body, n, wantFirstDelta, testUserMessage)
 		},
 		func(n int, stream bool) string {
 			return fmt.Sprintf("n: %d stream: %t", n, stream)
@@ -1019,7 +1019,7 @@ var _ = Describe("Simulator", forEachEngine(func() {
 var _ = DescribeTable("first chunk stream check",
 	func(stream string, wantErr string) {
 		err := InterceptGomegaFailure(func() {
-			checkFirstChunkStream(strings.NewReader(stream), 1, map[string]any{"role": "assistant", "content": ""}, false, "Hi")
+			checkFirstChunkStream(strings.NewReader(stream), 1, map[string]any{"role": "assistant", "content": ""}, "Hi")
 		})
 		if wantErr == "" {
 			Expect(err).NotTo(HaveOccurred())
@@ -1029,6 +1029,9 @@ var _ = DescribeTable("first chunk stream check",
 	},
 	Entry("accepts a well-formed stream",
 		sseEvents(testOpener, testText, testFinish, "[DONE]"), ""),
+	Entry("rejects an extra key on the opener delta",
+		sseEvents(strings.Replace(testOpener, `"content":""`, `"content":"","reasoning_content":null`, 1), testText, testFinish, "[DONE]"),
+		"must be exactly role and empty content"),
 	Entry("rejects a finish reason on the opener",
 		sseEvents(strings.Replace(testOpener, `"finish_reason":null`, `"finish_reason":"stop"`, 1), testText, testFinish, "[DONE]"),
 		"must not finish on the opener"),
@@ -1079,11 +1082,11 @@ func testChoice(frame string) string {
 }
 
 // checkFirstChunkStream reads a streamed chat completion as raw SSE and checks the events of each of the n choices
-// in order: an opener matching wantFirstDelta (or carrying its keys when subset is set) with an explicit null finish
-// reason, then text events that together equal wantText, then one {} event with finish reason "stop". The stream must
-// use the simulator's framing: every event is one "data: " line followed by a blank line, carries one choice (no usage
-// is requested), and the stream ends with exactly one [DONE] event.
-func checkFirstChunkStream(body io.Reader, n int, wantFirstDelta map[string]any, subset bool, wantText string) {
+// in order: an opener equal to wantFirstDelta with an explicit null finish reason, then text events that together equal
+// wantText, then one {} event with finish reason "stop". The stream must use the simulator's framing: every event is
+// one "data: " line followed by a blank line, carries one choice (no usage is requested), and the stream ends with
+// exactly one [DONE] event.
+func checkFirstChunkStream(body io.Reader, n int, wantFirstDelta map[string]any, wantText string) {
 	type event struct {
 		delta  map[string]any
 		finish any
@@ -1125,16 +1128,8 @@ func checkFirstChunkStream(body io.Reader, n int, wantFirstDelta map[string]any,
 		ev := events[i]
 		Expect(len(ev)).To(BeNumerically(">=", 3), "choice %d needs an opener, text and a finish event: %v", i, ev)
 		opener, text, last := ev[0], ev[1:len(ev)-1], ev[len(ev)-1]
-		if subset {
-			// No SGLang capture was taken, so only the keys this change adds are checked.
-			for k, v := range wantFirstDelta {
-				Expect(opener.delta).To(HaveKeyWithValue(k, v),
-					"choice %d first delta must carry role and empty content", i)
-			}
-		} else {
-			Expect(opener.delta).To(Equal(wantFirstDelta),
-				"choice %d first delta must carry role and empty content", i)
-		}
+		Expect(opener.delta).To(Equal(wantFirstDelta),
+			"choice %d first delta must be exactly role and empty content", i)
 		Expect(opener.finish).To(BeNil(), "choice %d must not finish on the opener", i)
 		var got strings.Builder
 		for _, e := range text {
