@@ -627,7 +627,7 @@ A response that stops at the `max_output_tokens` limit has status `incomplete` a
 
 ## Unmatched routes
 
-When the router finds no route for a request and does not redirect it, an unknown path returns `404` with `{"detail":"Not Found"}`, and a known path called with a method it does not serve returns `405` with `{"detail":"Method Not Allowed"}`. Both are `application/json`, the FastAPI default body that vLLM 0.34.0 returns. SGLang mode returns the same bodies; they have not been checked against SGLang.
+When the router finds no route for a request and does not redirect it, an unknown path returns `404` with `{"detail":"Not Found"}`, and a known path called with a method it does not serve returns `405` with `{"detail":"Method Not Allowed"}`. Both are `application/json`, the FastAPI default body that both engines return.
 
 Differences from vLLM that remain:
 
