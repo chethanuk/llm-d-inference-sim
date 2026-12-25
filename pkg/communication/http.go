@@ -84,7 +84,7 @@ func (c *Communication) startHTTPServer(ctx context.Context, listener net.Listen
 	c.transport = transport
 
 	r := fasthttprouter.New()
-	// vLLM answers unmatched routes with FastAPI's default JSON body, not plain text
+	// both engines answer unmatched routes with FastAPI's default JSON body, not plain text
 	r.NotFound = fastAPIErrorHandler(fasthttp.StatusNotFound)
 	r.MethodNotAllowed = fastAPIErrorHandler(fasthttp.StatusMethodNotAllowed)
 
