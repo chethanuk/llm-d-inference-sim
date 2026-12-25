@@ -1,0 +1,26 @@
+diff --git a/pkg/communication/http.go b/pkg/communication/http.go
+index 74f4488..8c111aa 100644
+--- a/pkg/communication/http.go
++++ b/pkg/communication/http.go
+@@ -1271,7 +1271,7 @@ func (c *Communication) HandleAudioSpeech(ctx *fasthttp.RequestCtx) {
+ 
+ 	// an omitted model means the served model
+ 	if req.Model != "" {
+-		if err := c.runtime.ValidateModel(req.Model); err != nil {
++		if err := c.runtime.ValidateBaseModel(req.Model, "audio speech"); err != nil {
+ 			c.sendError(ctx, err, false)
+ 			return
+ 		}
+diff --git a/pkg/tokenizer/test_utils.go b/pkg/tokenizer/test_utils.go
+index 55b3ce7..b08fc3d 100644
+--- a/pkg/tokenizer/test_utils.go
++++ b/pkg/tokenizer/test_utils.go
+@@ -160,7 +160,7 @@ func (tm *TokenizerManager) startRenderContainer(ctx context.Context, model stri
+ 			hostConfig.ExtraHosts = append(hostConfig.ExtraHosts,
+ 				testcontainers.HostInternal+":host-gateway")
+ 		}),
+-		testcontainers.WithWaitStrategy(
++		testcontainers.WithWaitStrategyAndDeadline(10*time.Minute,
+ 			wait.ForHTTP("/health").
+ 				WithPort("8000/tcp").
+ 				WithStartupTimeout(10*time.Minute),

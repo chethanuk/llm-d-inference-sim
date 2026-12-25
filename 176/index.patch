@@ -1,0 +1,393 @@
+diff --git a/docs/http-endpoints.md b/docs/http-endpoints.md
+index 07d7ebb..ebce2a9 100644
+--- a/docs/http-endpoints.md
++++ b/docs/http-endpoints.md
+@@ -88,6 +88,13 @@ Structure of requests/responses
+ 	            - id
+               - type
+               - index (sglang only; vLLM sends it only in streamed deltas)
++          - delta (streaming only; takes the place of `message` in each streamed choice)
++            - before a choice's first token batch, the simulator sends `delta:{"role":"assistant","content":""}`
++              with `finish_reason:null` on the choice. With the default `add_generation_prompt=true` and response
++              role `assistant`, vLLM v0.34.0 opens each choice the same way. Choices producing no token batch,
++              including `cache_threshold` responses, have no opener.
++            - subsequent deltas omit `role`. They may contain text, reasoning, tool calls or structured content.
++              Ordinary text ends with `delta:{}` and a finish reason. Usage-only chunks have `choices:[]`.
+           - logprobs
+             - content
+               - token
+diff --git a/pkg/api/multimodal_output_test.go b/pkg/api/multimodal_output_test.go
+index 8e7d524..3375a95 100644
+--- a/pkg/api/multimodal_output_test.go
++++ b/pkg/api/multimodal_output_test.go
+@@ -87,6 +87,29 @@ var _ = Describe("Chat completion reasoning JSON", func() {
+ 	})
+ })
+ 
++var _ = Describe("Chat completion stream delta JSON", func() {
++	streamRole := func(m Message) Message {
++		m.SetStreamRole(RoleAssistant)
++		return m
++	}
++	think := "think"
++	DescribeTable("marshals content",
++		func(msg Message, want string) {
++			data, err := json.Marshal(msg)
++			Expect(err).NotTo(HaveOccurred())
++			Expect(string(data)).To(MatchJSON(want))
++		},
++		Entry("opening role delta writes empty content", streamRole(Message{}), `{"role":"assistant","content":""}`),
++		Entry("opening role delta keeps non-empty content", streamRole(Message{Content: ChatComplContent{Raw: "hi"}}),
++			`{"role":"assistant","content":"hi"}`),
++		Entry("opening role delta with reasoning keeps null content", streamRole(Message{Reasoning: &think}),
++			`{"role":"assistant","reasoning":"think","content":null}`),
++		Entry("finish-reason-only delta stays empty", Message{}, `{}`),
++		Entry("role without SetStreamRole omits empty content", Message{Role: RoleAssistant}, `{"role":"assistant"}`),
++		Entry("content delta is unchanged", Message{Content: ChatComplContent{Raw: "hi"}}, `{"content":"hi"}`),
++	)
++})
++
+ var _ = Describe("ChatAudio in Message", func() {
+ 	It("marshals message.audio when Audio is set", func() {
+ 		msg := Message{
+diff --git a/pkg/api/response.go b/pkg/api/response.go
+index e29f64d..7c456a2 100644
+--- a/pkg/api/response.go
++++ b/pkg/api/response.go
+@@ -212,6 +212,16 @@ type Message struct {
+ 	ToolCallID string `json:"tool_call_id,omitempty"`
+ 	// Audio holds the audio output when the client requested the "audio" modality.
+ 	Audio *ChatAudio `json:"audio,omitempty"`
++	// emptyContent marshals an empty content as "content":"" instead of omitting it.
++	emptyContent bool
++}
++
++// SetStreamRole sets the role on the delta that opens a streamed chat choice.
++// vLLM sends that delta as {"role":...,"content":""}, so an empty content is
++// written out instead of omitted.
++func (m *Message) SetStreamRole(role string) {
++	m.Role = role
++	m.emptyContent = true
+ }
+ 
+ // SetReasoning stores text as this message's reasoning prefix under field, the
+@@ -226,8 +236,8 @@ func (m *Message) SetReasoning(field string, text string) {
+ }
+ 
+ // MarshalJSON omits the content field entirely when it carries no data
+-// (empty Raw and nil Structured), so finish-reason-only deltas marshal as
+-// {"role":...} or {} rather than {"content":""}.
++// (empty Raw and nil Structured) and SetStreamRole was not called, so
++// finish-reason-only deltas marshal as {} rather than {"content":""}.
+ func (m Message) MarshalJSON() ([]byte, error) {
+ 	type alias struct {
+ 		Role             string     `json:"role,omitempty"`
+@@ -240,11 +250,14 @@ func (m Message) MarshalJSON() ([]byte, error) {
+ 	}
+ 	a := alias{Role: m.Role, ToolCalls: m.ToolCalls, ToolCallID: m.ToolCallID, Audio: m.Audio,
+ 		Reasoning: m.Reasoning, ReasoningContent: m.ReasoningContent}
+-	if m.Content.Raw != "" || len(m.Content.Structured) > 0 {
++	switch {
++	case m.Content.Raw != "" || len(m.Content.Structured) > 0:
+ 		a.Content = &m.Content
+-	} else if (m.Reasoning != nil || m.ReasoningContent != nil) && m.Role == RoleAssistant {
++	case (m.Reasoning != nil || m.ReasoningContent != nil) && m.Role == RoleAssistant:
+ 		// A reasoning-only complete message has JSON null content, not an absent field.
+ 		a.Content = json.RawMessage("null")
++	case m.emptyContent:
++		a.Content = &m.Content
+ 	}
+ 	return json.Marshal(a)
+ }
+diff --git a/pkg/communication/response_builder.go b/pkg/communication/response_builder.go
+index 9738a13..3987e44 100644
+--- a/pkg/communication/response_builder.go
++++ b/pkg/communication/response_builder.go
+@@ -631,7 +631,8 @@ func (respBuilder *chatComplHTTPRespBuilder) createContentChunk(respCtx endpoint
+ 				api.CreateBaseResponseChoice(choiceIdx, respBuilder.finishReason(respCtx, finishReason)), api.Message{}))})
+ 
+ 	if len(role) > 0 {
+-		chunk.Choices[0].Delta.Role = role
++		// Only the stream's opening chunk carries the role.
++		chunk.Choices[0].Delta.SetStreamRole(role)
+ 	}
+ 	chunk.PromptTokenIDs = respBuilder.firstChunkPromptTokenIDs(respCtx, choiceIdx)
+ 	chunk.Choices[0].TokenIDs = respBuilder.outputTokenIDs(respCtx, tokens)
+diff --git a/pkg/tests/chat_completions_test.go b/pkg/tests/chat_completions_test.go
+index 3e95261..6d039b8 100644
+--- a/pkg/tests/chat_completions_test.go
++++ b/pkg/tests/chat_completions_test.go
+@@ -492,6 +492,64 @@ var _ = Describe("Simulator", forEachEngine(func() {
+ 		Entry(nil, common.ModeEcho, 3),
+ 	)
+ 
++	// The simulator opens with the captured vLLM delta in both engine modes. A real SGLang server also sends
++	// reasoning_content:null there, which the simulator omits.
++	DescribeTable("chat completions first stream chunk delta",
++		func(n int, stream bool) {
++			// First data frame of a streamed n=1 chat completion, captured from the vllm/vllm-openai:v0.34.0
++			// image serving Qwen/Qwen3-0.6B. An n=2 capture from pip-installed vllm 0.34.0 at temperature 0.7
++			// opened both choices with the same delta.
++			const vllmFirstFrame = `{"id":"chatcmpl-a05eaed661903522","object":"chat.completion.chunk","created":1797013407,"model":"Qwen/Qwen3-0.6B","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}],"prompt_token_ids":null,"prompt_text":null}`
++			var golden struct {
++				Choices []struct {
++					Delta map[string]any `json:"delta"`
++				} `json:"choices"`
++			}
++			Expect(json.Unmarshal([]byte(vllmFirstFrame), &golden)).To(Succeed())
++			wantFirstDelta := golden.Choices[0].Delta
++
++			ctx := context.TODO()
++			args := []string{"cmd", "--model", common.TestModelName, "--mode", common.ModeEcho, engineFlag(common.FieldConcurrency), "10"}
++			client, err := startServerWithArgs(ctx, args)
++			Expect(err).NotTo(HaveOccurred())
++
++			// vLLM rejects n>1 with greedy sampling, so the request uses the n=2 capture's temperature.
++			reqBody := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}],"n":%d,"stream":%t,"temperature":0.7}`,
++				common.TestModelName, testUserMessage, n, stream)
++			resp, err := client.Post("http://localhost/v1/chat/completions", "application/json", strings.NewReader(reqBody))
++			Expect(err).NotTo(HaveOccurred())
++			defer func() { Expect(resp.Body.Close()).To(Succeed()) }()
++			Expect(resp.StatusCode).To(Equal(http.StatusOK))
++
++			if !stream {
++				body, err := io.ReadAll(resp.Body)
++				Expect(err).NotTo(HaveOccurred())
++				var response map[string]any
++				Expect(json.Unmarshal(body, &response)).To(Succeed())
++				choices, ok := response["choices"].([]any)
++				Expect(ok).To(BeTrue(), "response: %s", body)
++				Expect(choices).To(HaveLen(n))
++				for _, c := range choices {
++					choice, ok := c.(map[string]any)
++					Expect(ok).To(BeTrue(), "response: %s", body)
++					message, ok := choice["message"].(map[string]any)
++					Expect(ok).To(BeTrue(), "response: %s", body)
++					Expect(message).To(HaveKeyWithValue("role", "assistant"))
++					Expect(message).To(HaveKeyWithValue("content", testUserMessage))
++				}
++				return
++			}
++
++			checkFirstChunkStream(resp.Body, n, wantFirstDelta, testUserMessage)
++		},
++		func(n int, stream bool) string {
++			return fmt.Sprintf("n: %d stream: %t", n, stream)
++		},
++		Entry(nil, 1, true),
++		Entry(nil, 2, true),
++		Entry(nil, 1, false),
++	)
++
+ 	It("echo mode with structured content blocks", func() {
+ 		ctx := context.TODO()
+ 		args := []string{"cmd", "--model", common.TestModelName, "--mode", common.ModeEcho}
+@@ -958,3 +1016,132 @@ var _ = Describe("Simulator", forEachEngine(func() {
+ 		})
+ 	})
+ }))
++
++var _ = DescribeTable("first chunk stream check",
++	func(stream string, wantErr string) {
++		err := InterceptGomegaFailure(func() {
++			checkFirstChunkStream(strings.NewReader(stream), 1, map[string]any{"role": "assistant", "content": ""}, "Hi")
++		})
++		if wantErr == "" {
++			Expect(err).NotTo(HaveOccurred())
++		} else {
++			Expect(err).To(MatchError(ContainSubstring(wantErr)))
++		}
++	},
++	Entry("accepts a well-formed stream",
++		sseEvents(testOpener, testText, testFinish, "[DONE]"), ""),
++	Entry("rejects a finish reason on the opener",
++		sseEvents(strings.Replace(testOpener, `"finish_reason":null`, `"finish_reason":"stop"`, 1), testText, testFinish, "[DONE]"),
++		"must not finish on the opener"),
++	Entry("rejects an extra key on the opener",
++		sseEvents(strings.Replace(testOpener, `"content":""`, `"content":"","tool_calls":[]`, 1), testText, testFinish, "[DONE]"),
++		"exactly the expected delta"),
++	Entry("rejects an opener without finish_reason",
++		sseEvents(strings.Replace(testOpener, `,"finish_reason":null`, "", 1), testText, testFinish, "[DONE]"),
++		"missing finish_reason"),
++	Entry("rejects wrong text",
++		sseEvents(testOpener, strings.Replace(testText, "Hi", "Ho", 1), testFinish, "[DONE]"),
++		"choice 0 echoed text"),
++	Entry("rejects events without blank separators",
++		"data: "+testOpener+"\ndata: "+testText+"\ndata: "+testFinish+"\ndata: [DONE]\n\n",
++		"one data line"),
++	Entry("rejects a second [DONE]",
++		sseEvents(testOpener, testText, testFinish, "[DONE]", "[DONE]"),
++		"early or repeated [DONE]"),
++	Entry("rejects a trailing data:[DONE] without a space",
++		sseEvents(testOpener, testText, testFinish, "[DONE]")+"data:[DONE]\n\n",
++		"early or repeated [DONE]"),
++	Entry("rejects several same-index choices in one event",
++		sseEvents(`{"choices":[`+testChoice(testOpener)+`,`+testChoice(testText)+`,`+testChoice(testFinish)+`]}`, "[DONE]"),
++		"one choice"),
++	Entry("rejects a fractional index",
++		sseEvents(testOpener, strings.Replace(testText, `"index":0`, `"index":0.5`, 1), testFinish, "[DONE]"),
++		"index"),
++	Entry("rejects an unterminated final event",
++		strings.TrimSuffix(sseEvents(testOpener, testText, testFinish, "[DONE]"), "\n\n"),
++		"blank line"),
++)
++
++const (
++	testOpener = `{"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}`
++	testText   = `{"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}`
++	testFinish = `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
++)
++
++// sseEvents writes each payload as a "data: " line followed by a blank line, the framing the simulator uses.
++func sseEvents(payloads ...string) string {
++	var b strings.Builder
++	for _, p := range payloads {
++		b.WriteString("data: " + p + "\n\n")
++	}
++	return b.String()
++}
++
++// testChoice returns the single choice object of a one-choice frame.
++func testChoice(frame string) string {
++	return strings.TrimSuffix(strings.TrimPrefix(frame, `{"choices":[`), `]}`)
++}
++
++// checkFirstChunkStream reads a streamed chat completion as raw SSE and checks the events of each of the n choices
++// in order: an opener equal to wantFirstDelta with an explicit null finish
++// reason, then text events that together equal wantText, then one {} event with finish reason "stop". The stream must
++// use the simulator's framing: every event is one "data: " line followed by a blank line, carries one choice (no usage
++// is requested), and the stream ends with exactly one [DONE] event.
++func checkFirstChunkStream(body io.Reader, n int, wantFirstDelta map[string]any, wantText string) {
++	type event struct {
++		delta  map[string]any
++		finish any
++	}
++	raw, err := io.ReadAll(body)
++	Expect(err).NotTo(HaveOccurred())
++	Expect(string(raw)).To(HaveSuffix("\n\n"), "final event must end with a blank line")
++	blocks := strings.Split(strings.TrimSuffix(string(raw), "\n\n"), "\n\n")
++	events := make(map[int][]event)
++	for i, block := range blocks {
++		data, ok := strings.CutPrefix(block, "data: ")
++		Expect(ok && !strings.Contains(data, "\n")).To(BeTrue(), "each event must be one data line: %q", block)
++		if i == len(blocks)-1 {
++			Expect(data).To(Equal("[DONE]"), "stream must end with one [DONE]")
++			break
++		}
++		Expect(data).NotTo(Equal("[DONE]"), "early or repeated [DONE]")
++		var frame struct {
++			Choices []map[string]json.RawMessage `json:"choices"`
++		}
++		Expect(json.Unmarshal([]byte(data), &frame)).To(Succeed(), "event: %s", data)
++		Expect(frame.Choices).To(HaveLen(1), "each event must carry one choice: %s", data)
++		choice := frame.Choices[0]
++		var index int
++		Expect(json.Unmarshal(choice["index"], &index)).To(Succeed(), "index must be an integer: %s", data)
++		Expect(index).To(BeNumerically(">=", 0), "index must not be negative: %s", data)
++		var delta map[string]any
++		Expect(json.Unmarshal(choice["delta"], &delta)).To(Succeed(), "event: %s", data)
++		Expect(delta).NotTo(BeNil(), "missing delta: %s", data)
++		finishRaw, ok := choice["finish_reason"]
++		Expect(ok).To(BeTrue(), "missing finish_reason: %s", data)
++		var finish any
++		Expect(json.Unmarshal(finishRaw, &finish)).To(Succeed(), "event: %s", data)
++		events[index] = append(events[index], event{delta: delta, finish: finish})
++	}
++
++	Expect(events).To(HaveLen(n))
++	for i := 0; i < n; i++ {
++		ev := events[i]
++		Expect(len(ev)).To(BeNumerically(">=", 3), "choice %d needs an opener, text and a finish event: %v", i, ev)
++		opener, text, last := ev[0], ev[1:len(ev)-1], ev[len(ev)-1]
++		Expect(opener.delta).To(Equal(wantFirstDelta),
++			"choice %d opener must be exactly the expected delta", i)
++		Expect(opener.finish).To(BeNil(), "choice %d must not finish on the opener", i)
++		var got strings.Builder
++		for _, e := range text {
++			Expect(e.finish).To(BeNil(), "choice %d finished before its last event", i)
++			Expect(e.delta).NotTo(HaveKey("role"), "choice %d later event must not repeat role", i)
++			content, ok := e.delta["content"].(string)
++			Expect(ok && content != "").To(BeTrue(), "choice %d text event must carry text: %v", i, e.delta)
++			got.WriteString(content)
++		}
++		Expect(got.String()).To(Equal(wantText), "choice %d echoed text", i)
++		Expect(last.delta).To(BeEmpty(), "choice %d finish delta must be {}", i)
++		Expect(last.finish).To(Equal("stop"), "choice %d must finish with stop", i)
++	}
++}
+diff --git a/pkg/tests/reasoning_test.go b/pkg/tests/reasoning_test.go
+index a3e8082..70ef2ac 100644
+--- a/pkg/tests/reasoning_test.go
++++ b/pkg/tests/reasoning_test.go
+@@ -96,6 +96,7 @@ var _ = Describe("chat completion reasoning usage", func() {
+ 			reason := map[int]string{}
+ 			content := map[int]string{}
+ 			seenContent := map[int]bool{}
++			opened := map[int]bool{}
+ 			var usage int
+ 			var reasoningUsage *int
+ 			var created int64
+@@ -122,6 +123,22 @@ var _ = Describe("chat completion reasoning usage", func() {
+ 					} `json:"usage"`
+ 				}
+ 				Expect(json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &frame)).To(Succeed())
++				var raw struct {
++					Choices []struct {
++						Index int                        `json:"index"`
++						Delta map[string]json.RawMessage `json:"delta"`
++					} `json:"choices"`
++				}
++				Expect(json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &raw)).To(Succeed())
++				for _, choice := range raw.Choices {
++					if !opened[choice.Index] {
++						opened[choice.Index] = true
++						Expect(string(choice.Delta["role"])).To(Equal(`"assistant"`))
++						Expect(string(choice.Delta["content"])).To(Equal(`""`))
++					} else {
++						Expect(choice.Delta).NotTo(HaveKey("role"))
++					}
++				}
+ 				if created == 0 {
+ 					Expect(frame.Created).To(BeNumerically(">", 0))
+ 					created = frame.Created
+@@ -153,6 +170,7 @@ var _ = Describe("chat completion reasoning usage", func() {
+ 				}
+ 			}
+ 			Expect(scanner.Err()).NotTo(HaveOccurred())
++			Expect(opened).To(HaveLen(2))
+ 			Expect(reason).To(HaveLen(2))
+ 			Expect(content).To(HaveLen(2))
+ 			for i := 0; i < 2; i++ {
+diff --git a/pkg/tests/tools_test.go b/pkg/tests/tools_test.go
+index ebd0d01..bfe2742 100644
+--- a/pkg/tests/tools_test.go
++++ b/pkg/tests/tools_test.go
+@@ -450,8 +450,12 @@ var _ = Describe("Simulator for request with tools", Ordered, forEachEngine(func
+ 				chunk = stream.Current()
+ 				for _, choice := range chunk.Choices {
+ 					if choice.Delta.Role != "" {
++						Expect(role).To(BeEmpty(), "only the opening delta carries a role")
++						Expect(choice.Delta.JSON.Content.Raw()).To(Equal(`""`))
++						Expect(choice.Delta.ToolCalls).To(BeEmpty())
+ 						role = choice.Delta.Role
+ 					} else if choice.FinishReason == "" || choice.FinishReason == common.ToolsFinishReason {
++						Expect(choice.Delta.JSON.Content.Raw()).To(Equal(respjson.Omitted))
+ 						toolCalls := choice.Delta.ToolCalls
+ 						Expect(toolCalls).To(HaveLen(1))
+ 						tc := toolCalls[0]
+@@ -476,6 +480,7 @@ var _ = Describe("Simulator for request with tools", Ordered, forEachEngine(func
+ 				}
+ 				Expect(string(chunk.Object)).To(Equal(api.ChatCompletionChunkObject))
+ 			}
++			Expect(stream.Err()).NotTo(HaveOccurred())
+ 
+ 			Expect(numberOfChunksWithUsage).To(Equal(1))
+ 			Expect(chunk.Usage.PromptTokens).To(Equal(userMsgTokens))
+@@ -483,6 +488,7 @@ var _ = Describe("Simulator for request with tools", Ordered, forEachEngine(func
+ 			Expect(chunk.Usage.TotalTokens).To(Equal(chunk.Usage.PromptTokens + chunk.Usage.CompletionTokens))
+ 
+ 			Expect(role).Should(Equal("assistant"))
++			Expect(args).NotTo(BeEmpty())
+ 
+ 			for functionName, callArgs := range args {
+ 				joinedArgs := strings.Join(callArgs, "")

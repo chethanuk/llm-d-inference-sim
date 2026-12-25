@@ -1,0 +1,128 @@
+diff --git a/docs/http-endpoints.md b/docs/http-endpoints.md
+index 07d7ebb..bcded25 100644
+--- a/docs/http-endpoints.md
++++ b/docs/http-endpoints.md
+@@ -656,6 +656,18 @@ When the turn is a tool call (`tools` present and `tool_choice` is not `none`, a
+ 
+ A response that stops at the `max_output_tokens` limit has status `incomplete` and `incomplete_details.reason` `max_output_tokens`, and its stream ends with `response.incomplete` instead of `response.completed`. The output item the limit cut also has status `incomplete`.
+ 
++## Unmatched routes
++
++When the router finds no route for a request and does not redirect it, an unknown path returns `404` with `{"detail":"Not Found"}`, and a known path called with a method it does not serve returns `405` with `{"detail":"Method Not Allowed"}`. Both are `application/json`, the FastAPI default body that both vLLM and SGLang return.
++
++Differences from vLLM that remain:
++
++- The `405` `Allow` header ends with `OPTIONS`. vLLM lists only the route's methods.
++- `OPTIONS` on a registered path returns `200` with that `Allow` header and an empty body. vLLM returns `405`, and with the default `--allowed-origins` it answers a CORS preflight (`Origin` plus `Access-Control-Request-Method`) with `400` "Disallowed CORS origin". The simulator has no CORS handling.
++- A path that differs from a route registered for the request's method only by a trailing slash or by letter case is redirected before the handlers above run: `301` for `GET`, `307` for other methods. vLLM redirects a trailing-slash mismatch with `307` and matches paths case-sensitively, so a case mismatch is a `404` there.
++- A path that differs only by a trailing slash from a route registered for other methods, such as `GET /v1/chat/completions/`, is not redirected and returns `404`. vLLM redirects any trailing-slash mismatch with `307`, even when the route does not serve the request's method.
++- The literal path `/*`, with any method other than `OPTIONS`, returns `405` with the JSON body above, because the router reads `*` as the server-wide `OPTIONS` target. vLLM returns `404`.
++
+ ## `finish_reason` values
+ 
+ The `finish_reason` field in choices may be one of:
+diff --git a/pkg/communication/http.go b/pkg/communication/http.go
+index e50c38c..76b1009 100644
+--- a/pkg/communication/http.go
++++ b/pkg/communication/http.go
+@@ -101,6 +101,9 @@ func (c *Communication) routes(transport Transport) fasthttp.RequestHandler {
+ 	c.transport = transport
+ 
+ 	r := fasthttprouter.New()
++	// both engines answer unmatched routes with FastAPI's default JSON body, not plain text
++	r.NotFound = fastAPIErrorHandler(fasthttp.StatusNotFound)
++	r.MethodNotAllowed = fastAPIErrorHandler(fasthttp.StatusMethodNotAllowed)
+ 
+ 	// support completion APIs
+ 	r.POST(chatCompletionsRoute, c.HandleChatCompletions)
+@@ -896,6 +899,21 @@ func (c *Communication) sendError(ctx *fasthttp.RequestCtx, err *api.Error, isIn
+ 	}
+ }
+ 
++// fastAPIErrorHandler writes status with FastAPI's default {"detail":<status text>} body.
++func fastAPIErrorHandler(status int) fasthttp.RequestHandler {
++	body, err := json.Marshal(struct {
++		Detail string `json:"detail"`
++	}{fasthttp.StatusMessage(status)})
++	if err != nil {
++		panic(err) // a struct with one string field always marshals
++	}
++	return func(ctx *fasthttp.RequestCtx) {
++		ctx.SetContentType("application/json")
++		ctx.SetStatusCode(status)
++		ctx.SetBody(body)
++	}
++}
++
+ // readTokenizeRequest reads and parses data from the body of the given request
+ func (c *Communication) readTokenizeRequest(ctx *fasthttp.RequestCtx) (*api.TokenizeRequest, error) {
+ 	var tokenizeReq api.TokenizeRequest
+diff --git a/pkg/tests/http_server_test.go b/pkg/tests/http_server_test.go
+index 4c833a4..c8918f1 100644
+--- a/pkg/tests/http_server_test.go
++++ b/pkg/tests/http_server_test.go
+@@ -554,6 +554,64 @@ var _ = Describe("Server", forEachEngine(func() {
+ 
+ }))
+ 
++// In both engines, FastAPI's default handler answers unmatched routes and methods with a JSON
++// detail body, so clients parsing JSON errors must not see plain text.
++var _ = Describe("Server unmatched routes", forEachEngine(func() {
++	do := func(method string, path string) (*http.Response, []byte) {
++		client, err := startServer(context.TODO(), common.ModeRandom)
++		Expect(err).NotTo(HaveOccurred())
++		defer client.CloseIdleConnections()
++
++		req, err := http.NewRequest(method, "http://localhost"+path, nil)
++		Expect(err).NotTo(HaveOccurred())
++		resp, err := client.Do(req)
++		Expect(err).NotTo(HaveOccurred())
++		defer func() { Expect(resp.Body.Close()).To(Succeed()) }()
++
++		body, err := io.ReadAll(resp.Body)
++		Expect(err).NotTo(HaveOccurred())
++		return resp, body
++	}
++
++	DescribeTable("return FastAPI-style JSON errors",
++		func(method string, path string, expectedStatus int, expectedBody string, expectedAllow string) {
++			resp, body := do(method, path)
++			Expect(resp.StatusCode).To(Equal(expectedStatus))
++			Expect(resp.Header.Get("Content-Type")).To(Equal("application/json"))
++			// byte-exact, as in the vLLM 0.34.0 captures (content-length 22 and 31)
++			Expect(string(body)).To(Equal(expectedBody))
++			Expect(resp.ContentLength).To(Equal(int64(len(expectedBody))))
++			// vLLM sends "POST"; fasthttprouter appends OPTIONS to every non-empty Allow.
++			// Order is not pinned: the router builds Allow from a map.
++			if expectedAllow == "" {
++				Expect(resp.Header.Get("Allow")).To(BeEmpty())
++			} else {
++				Expect(strings.Split(resp.Header.Get("Allow"), ", ")).To(ConsistOf(strings.Split(expectedAllow, ", ")))
++			}
++		},
++		Entry("GET on an unknown path returns 404",
++			http.MethodGet, "/nope", http.StatusNotFound, `{"detail":"Not Found"}`, ""),
++		Entry("POST on an unknown path returns 404",
++			http.MethodPost, "/nope", http.StatusNotFound, `{"detail":"Not Found"}`, ""),
++		Entry("GET on /v1/chat/completions returns 405",
++			http.MethodGet, "/v1/chat/completions", http.StatusMethodNotAllowed, `{"detail":"Method Not Allowed"}`, "POST, OPTIONS"),
++		Entry("GET on /v1/completions returns 405",
++			http.MethodGet, "/v1/completions", http.StatusMethodNotAllowed, `{"detail":"Method Not Allowed"}`, "POST, OPTIONS"),
++		Entry("POST on /v1/models returns 405",
++			http.MethodPost, "/v1/models", http.StatusMethodNotAllowed, `{"detail":"Method Not Allowed"}`, "GET, OPTIONS"),
++	)
++
++	// Simulator-only: fasthttprouter's HandleOPTIONS answers 200, where vLLM 0.34.0
++	// answers 405 {"detail":"Method Not Allowed"} (and, with the default
++	// --allowed-origins, 400 to a CORS preflight).
++	It("answers OPTIONS on a registered route with 200, unlike vLLM", func() {
++		resp, body := do(http.MethodOptions, "/v1/chat/completions")
++		Expect(resp.StatusCode).To(Equal(http.StatusOK))
++		Expect(resp.Header.Get("Allow")).To(Equal("POST, OPTIONS"))
++		Expect(body).To(BeEmpty())
++	})
++}))
++
+ func expectUniformSpan(tokenIDs []uint32, p api.RenderPlaceholder) {
+ 	Expect(p.Offset).To(BeNumerically(">=", 0))
+ 	Expect(p.Length).To(BeNumerically(">", 1))

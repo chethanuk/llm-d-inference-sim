@@ -1,0 +1,13 @@
+diff --git a/pkg/tokenizer/test_utils.go b/pkg/tokenizer/test_utils.go
+index 55b3ce7..69a3e05 100644
+--- a/pkg/tokenizer/test_utils.go
++++ b/pkg/tokenizer/test_utils.go
+@@ -160,7 +160,7 @@ func (tm *TokenizerManager) startRenderContainer(ctx context.Context, model stri
+ 			hostConfig.ExtraHosts = append(hostConfig.ExtraHosts,
+ 				testcontainers.HostInternal+":host-gateway")
+ 		}),
+-		testcontainers.WithWaitStrategy(
++		testcontainers.WithWaitStrategyAndDeadline(5*time.Minute,
+ 			wait.ForHTTP("/health").
+ 				WithPort("8000/tcp").
+ 				WithStartupTimeout(10*time.Minute),

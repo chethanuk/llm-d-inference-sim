@@ -1,0 +1,16 @@
+diff --git a/helm/llm-d-inference-sim/values.yaml b/helm/llm-d-inference-sim/values.yaml
+index f07ec65..0b64706 100644
+--- a/helm/llm-d-inference-sim/values.yaml
++++ b/helm/llm-d-inference-sim/values.yaml
+@@ -111,7 +111,7 @@ config:
+   - '{"name":"lora1","path":"/path/to/lora1"}'
+   - '{"name":"lora2","path":"/path/to/lora2"}'
+   mode: "echo"
+-  timeToFirstToken: 500ms
+-  interTokenLatency: 50ms
+-  kvCacheTransferLatency: 50ms
++  timeToFirstToken: 500
++  interTokenLatency: 50 
++  kvCacheTransferLatency: 50
+   seed: 100100100
+\ No newline at end of file

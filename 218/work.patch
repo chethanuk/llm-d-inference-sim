@@ -1,0 +1,24 @@
+diff --git a/pkg/endpoint/tools_utils.go b/pkg/endpoint/tools_utils.go
+index 33b9db5..0d6cde6 100644
+--- a/pkg/endpoint/tools_utils.go
++++ b/pkg/endpoint/tools_utils.go
+@@ -348,17 +348,9 @@ func createArgument(property any, config *common.ToolCallConfig, random *common.
+ 	case "string":
+ 		return getStringArgument(random), nil
+ 	case "integer":
+-		low, high, err := integerRange(propertyMap, config.MinToolCallIntegerParam, config.MaxToolCallIntegerParam)
+-		if err != nil {
+-			return nil, err
+-		}
+-		return random.RandomInt(low, high), nil
++		return random.RandomInt(config.MinToolCallIntegerParam, config.MaxToolCallIntegerParam), nil
+ 	case "number":
+-		low, high, err := numberRange(propertyMap, config.MinToolCallNumberParam, config.MaxToolCallNumberParam)
+-		if err != nil {
+-			return nil, err
+-		}
+-		return random.RandomFloat(low, high), nil
++		return random.RandomFloat(config.MinToolCallNumberParam, config.MaxToolCallNumberParam), nil
+ 	case "boolean":
+ 		return random.FlipCoin(), nil
+ 	case paramTypeNull:

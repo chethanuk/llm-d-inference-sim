@@ -1,0 +1,214 @@
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 1affa8f..1d63717 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -34,7 +34,7 @@ its own flag and config-file key for them. They are listed under
+ declares is the only one it answers to, on the command line and in a config file alike.
+ 
+ ### General
+-- `config`: the path to a yaml configuration file that can contain the simulator's command line parameters. If a parameter is defined in both the config file and the command line, the command line value overwrites the configuration file value. An example that loads under any engine is [manifests/basic-config.yaml](../manifests/basic-config.yaml); [manifests/vllm-config.yaml](../manifests/vllm-config.yaml) and [manifests/sglang-config.yaml](../manifests/sglang-config.yaml) are written for one engine each and name it in their `engine` key. A key the simulator does not recognize, at the top level or inside a nested block, is an error, not a no-op: startup fails naming the key, for example `latencies.time-to-first-tokn`. Since some settings are engine-owned, which keys are recognized depends on the selected engine; see [Engines](engine-backends.md).
++- `config`: the path to a yaml configuration file that can contain the simulator's command line parameters. If a parameter is defined in both the config file and the command line, the command line value overwrites the configuration file value. An example that loads under any engine is [manifests/basic-config.yaml](../manifests/basic-config.yaml); [manifests/vllm-config.yaml](../manifests/vllm-config.yaml) and [manifests/sglang-config.yaml](../manifests/sglang-config.yaml) are written for one engine each and name it in their `engine` key. A key the simulator does not recognize is an error, not a no-op: startup fails naming the key. Since some settings are engine-owned, which keys are recognized depends on the selected engine; see [Engines](engine-backends.md).
+ - `port`: the port the simulator listens on, default is 8000
+ - `max-request-body-size-mb`: maximum allowed size of an HTTP request body in megabytes, optional, default is 4 (matching the fasthttp built-in default). Must be between 1 and 512.
+ - `engine`: the inference engine to simulate, one of `vllm` or `sglang`, optional, default is `vllm`. SGLang support is experimental: it currently covers the OpenAI-compatible endpoints, the metrics subset with fake metrics, and the KV cache, and rejects a configuration asking for LoRA adapters, sleep mode, or encoder-only mode; see [SGLang support](engine-backends.md#sglang-support-experimental). Determines which flags, environment variables, metric names, and KV-event format the simulator uses; see [Engines](engine-backends.md). If you omit `--engine` on the command line, a non-empty `SIM_ENGINE` environment variable can supply it; see [Configuration precedence](#configuration-precedence) and [Environment variables](#environment-variables).
+diff --git a/docs/engine-backends.md b/docs/engine-backends.md
+index 086a103..7880fae 100644
+--- a/docs/engine-backends.md
++++ b/docs/engine-backends.md
+@@ -123,12 +123,11 @@ The order matters because each step's output is the next step's input. `main` re
+    4. Common flags are registered, then `BindFlags` registers the engine's own and claims the keys of the
+       fields it names, the raw tree in hand. Each flag defaults to the value the config already holds, so
+       an unset flag preserves the YAML value and a set flag wins.
+-   5. Any YAML key still unclaimed is reported as unrecognized, at the top level or inside a common block
+-      such as `latencies`; a key an engine's own block does not define is reported when that block is read
+-      in step 4. The engine claims its own groups by deleting them from the raw tree as it reads them, so
+-      an engine that does not implement a feature gets the rejection for free and never names another
+-      engine's keys. Another engine's name for an engine-named field is unclaimed too, so a file written
+-      for a different engine is reported the same way.
++   5. Any top-level YAML key still unclaimed is reported as unrecognized. The engine claims its own
++      groups by deleting them from the raw tree as it reads them, so an engine that does not implement
++      a feature gets the rejection for free and never names another engine's keys. Another engine's name
++      for an engine-named field is unclaimed too, so a file written for a different engine is reported
++      the same way.
+    6. `f.Parse` reads the command line.
+    7. Common environment variables are applied, then `ApplyEnv`. It receives `f.Changed` so an environment
+       variable can act as a fallback for an unset flag rather than an override of a set one.
+diff --git a/pkg/common/config.go b/pkg/common/config.go
+index 5d63649..c100427 100644
+--- a/pkg/common/config.go
++++ b/pkg/common/config.go
+@@ -23,7 +23,6 @@ import (
+ 	"maps"
+ 	"os"
+ 	"reflect"
+-	"regexp"
+ 	"sort"
+ 	"strings"
+ 	"time"
+@@ -633,7 +632,7 @@ func (c *Configuration) load(configFile string) (map[string]any, error) {
+ // so an engine can apply the same folding to its own engine-specific groups
+ // (e.g. lora) from the raw YAML tree returned by load().
+ func FoldLegacyKeys(raw map[string]any, nestedKey string, flatKeys []string) error {
+-	nested, isMap := raw[nestedKey].(map[string]any)
++	nested, _ := raw[nestedKey].(map[string]any)
+ 
+ 	var setFlatKeys []string
+ 	for _, key := range flatKeys {
+@@ -641,10 +640,7 @@ func FoldLegacyKeys(raw map[string]any, nestedKey string, flatKeys []string) err
+ 			setFlatKeys = append(setFlatKeys, key)
+ 		}
+ 	}
+-	// A scalar, or a map with a non-string key, is not a map[string]any either;
+-	// folding over it would drop it without an error.
+-	present := len(nested) > 0 || (raw[nestedKey] != nil && !isMap)
+-	if len(setFlatKeys) > 0 && present {
++	if len(setFlatKeys) > 0 && len(nested) > 0 {
+ 		return fmt.Errorf("%s settings mix the legacy flat layout (%s) with the nested %s block; use only one",
+ 			nestedKey, strings.Join(setFlatKeys, ", "), nestedKey)
+ 	}
+@@ -665,16 +661,12 @@ func FoldLegacyKeys(raw map[string]any, nestedKey string, flatKeys []string) err
+ // UnmarshalYAMLKey re-marshals raw[key] back to YAML and unmarshals it into
+ // out, using out's own yaml tags. This lets an engine parse a nested block
+ // of the raw YAML tree returned by load() with its own wire format, without
+-// common needing to know that engine's tags. A key inside the block that out
+-// has no field for is an error. A no-op if key is absent.
++// common needing to know that engine's tags. A no-op if key is absent.
+ func UnmarshalYAMLKey(raw map[string]any, key string, out any) error {
+ 	v, ok := raw[key]
+ 	if !ok {
+ 		return nil
+ 	}
+-	if unknown := unknownYAMLKeys(v, reflect.TypeOf(out), key+"."); len(unknown) > 0 {
+-		return fmt.Errorf("unrecognized configuration key(s): %s", strings.Join(unknown, ", "))
+-	}
+ 	data, err := yaml.Marshal(v)
+ 	if err != nil {
+ 		return fmt.Errorf("failed to marshal %q: %w", key, err)
+@@ -685,62 +677,28 @@ func UnmarshalYAMLKey(raw map[string]any, key string, out any) error {
+ 	return nil
+ }
+ 
+-// rejectUnknownYAMLKeys reports the keys of raw that nothing claimed, at the top
+-// level or inside a block common to all engines (e.g. latencies). load() folds
+-// this package's legacy flat layouts into their nested blocks and the active
+-// engine's BindFlags deletes the groups it unmarshals, so a key still present
+-// here belongs to neither: it is either a typo, or a setting of a feature the
+-// chosen engine does not implement. Reporting it beats loading it as a silent
+-// no-op, which is what the non-strict unmarshal in load() would otherwise do.
++// rejectUnknownYAMLKeys reports the top-level keys of raw that nothing claimed.
++// load() folds this package's legacy flat layouts into their nested blocks and
++// the active engine's BindFlags deletes the groups it unmarshals, so a key
++// still present here belongs to neither: it is either a typo, or a setting of
++// a feature the chosen engine does not implement. Reporting it beats loading
++// it as a silent no-op, which is what the non-strict unmarshal in load() would
++// otherwise do.
+ func rejectUnknownYAMLKeys(raw map[string]any, engineName string) error {
+-	// The engine-owned groups are tagged yaml:"-" in Configuration, so they count
+-	// as unknown by construction; the engine claims them by consuming them.
+-	unknown := unknownYAMLKeys(raw, reflect.TypeOf(Configuration{}), "")
++	unknown := make([]string, 0, len(raw))
++	for key := range raw {
++		if !configYAMLKeySet[key] {
++			unknown = append(unknown, key)
++		}
++	}
+ 	if len(unknown) == 0 {
+ 		return nil
+ 	}
++	sort.Strings(unknown)
+ 	return fmt.Errorf("the '%s' engine does not recognize the following configuration key(s): %s",
+ 		engineName, strings.Join(unknown, ", "))
+ }
+ 
+-var plainYAMLKey = regexp.MustCompile(`^[\w.:-]+$`)
+-
+-// unknownYAMLKeys returns, sorted and prefixed with prefix, the keys of block
+-// that t or a struct nested in t has no yaml tag for. A block that is not a map,
+-// or a t that is not a struct, has none.
+-func unknownYAMLKeys(block any, t reflect.Type, prefix string) []string {
+-	if t.Kind() == reflect.Pointer {
+-		t = t.Elem()
+-	}
+-	// Reflection, since a map with a non-string key decodes to map[any]any.
+-	m := reflect.ValueOf(block)
+-	if m.Kind() != reflect.Map || t.Kind() != reflect.Struct {
+-		return nil
+-	}
+-	fields := make(map[string]reflect.Type, t.NumField())
+-	for i := range t.NumField() {
+-		f := t.Field(i)
+-		if key := yamlKeyOf(f); key != "" {
+-			fields[key] = f.Type
+-		}
+-	}
+-	var unknown []string
+-	for iter := m.MapRange(); iter.Next(); {
+-		key := fmt.Sprint(iter.Key().Interface())
+-		if fieldType, ok := fields[key]; ok {
+-			unknown = append(unknown, unknownYAMLKeys(iter.Value().Interface(), fieldType, prefix+key+".")...)
+-		} else {
+-			// This can be a mistyped value, such as a URL with a password, so do not print it.
+-			if !plainYAMLKey.MatchString(key) {
+-				key = "<not a plain key>"
+-			}
+-			unknown = append(unknown, prefix+key)
+-		}
+-	}
+-	sort.Strings(unknown)
+-	return unknown
+-}
+-
+ // Placeholder keys of the three core fields the engines disagree on the name of,
+ // matching their json tags. An engine passes one to DeclareConfigIntField to say
+ // which field its flag names; none is a name any engine answers to.
+@@ -1033,6 +991,7 @@ var (
+ 	toolCallYAMLKeys    []string
+ 	datasetYAMLKeys     []string
+ 	sslYAMLKeys         []string
++	configYAMLKeySet    map[string]bool
+ )
+ 
+ func init() {
+@@ -1053,6 +1012,14 @@ func init() {
+ 	for _, key := range latenciesYAMLKeys {
+ 		latenciesYAMLKeySet[key] = true
+ 	}
++
++	// The engine-owned groups are tagged yaml:"-", so they are absent from this
++	// set by construction; the engine claims them by consuming them.
++	configKeys := yamlKeysOf(reflect.TypeOf(Configuration{}))
++	configYAMLKeySet = make(map[string]bool, len(configKeys))
++	for _, key := range configKeys {
++		configYAMLKeySet[key] = true
++	}
+ }
+ 
+ // collectFieldMeta walks t's direct fields, adding each duration field's JSON
+@@ -1079,22 +1046,16 @@ func collectFieldMeta(t reflect.Type) {
+ func yamlKeysOf(t reflect.Type) []string {
+ 	var keys []string
+ 	for i := range t.NumField() {
+-		if yamlKey := yamlKeyOf(t.Field(i)); yamlKey != "" {
+-			keys = append(keys, yamlKey)
++		f := t.Field(i)
++		yamlKey := strings.SplitN(f.Tag.Get("yaml"), ",", 2)[0]
++		if yamlKey == "" || yamlKey == "-" {
++			continue
+ 		}
++		keys = append(keys, yamlKey)
+ 	}
+ 	return keys
+ }
+ 
+-// yamlKeyOf returns the YAML key name of f, or "" if it has none.
+-func yamlKeyOf(f reflect.StructField) string {
+-	key := strings.SplitN(f.Tag.Get("yaml"), ",", 2)[0]
+-	if key == "-" {
+-		return ""
+-	}
+-	return key
+-}
+-
+ // normalizeDurationStrings converts duration string values (e.g. "1s") in raw
+ // to nanosecond integers in-place, so subsequent json.Unmarshal into
+ // time.Duration fields works correctly. Non-string values are left unchanged.

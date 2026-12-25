@@ -1,0 +1,37 @@
+diff --git a/pkg/api/audio_speech.go b/pkg/api/audio_speech.go
+index 30c80d2..fa55d8d 100644
+--- a/pkg/api/audio_speech.go
++++ b/pkg/api/audio_speech.go
+@@ -32,7 +32,7 @@ type AudioSpeechRequest struct {
+ 	// ResponseFormat is the audio encoding: mp3 (default), opus, aac, flac, wav, pcm.
+ 	ResponseFormat string `json:"response_format,omitempty"`
+ 	// Speed controls playback speed in the range [0.25, 4.0]. Default is 1.0.
+-	Speed *float64 `json:"speed,omitempty"`
++	Speed float64 `json:"speed,omitempty"`
+ 	// Stream enables streaming. When true the response is a series of SSE events
+ 	// (speech.audio.delta, speech.audio.done).
+ 	Stream bool `json:"stream,omitempty"`
+diff --git a/pkg/communication/http.go b/pkg/communication/http.go
+index e45fbd4..e50c38c 100644
+--- a/pkg/communication/http.go
++++ b/pkg/communication/http.go
+@@ -1303,19 +1303,6 @@ func (c *Communication) HandleAudioSpeech(ctx *fasthttp.RequestCtx) {
+ 		return
+ 	}
+ 
+-	// an omitted model means the served model
+-	if req.Model != "" {
+-		if err := c.runtime.ValidateModel(req.Model); err != nil {
+-			c.sendError(ctx, err, false)
+-			return
+-		}
+-	}
+-	if req.Speed != nil && (*req.Speed < 0.25 || *req.Speed > 4.0) {
+-		errToSend := api.NewError("speed must be between 0.25 and 4.0", fasthttp.StatusBadRequest, nil)
+-		c.sendError(ctx, &errToSend, false)
+-		return
+-	}
+-
+ 	c.addResponseHeaders(ctx, c.getRequestID(ctx))
+ 
+ 	// stream_format="audio" streams raw audio bytes instead of SSE events,

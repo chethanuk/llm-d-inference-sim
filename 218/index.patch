@@ -1,0 +1,19 @@
+diff --git a/pkg/endpoint/request.go b/pkg/endpoint/request.go
+index a700ffd..8c07652 100644
+--- a/pkg/endpoint/request.go
++++ b/pkg/endpoint/request.go
+@@ -378,12 +378,8 @@ func (reqCtx *baseRequestContext) HandleRequest() (ResponseContext, *api.Error)
+ 	if err != nil {
+ 		prefix := "failed to create response for " + req.AsString() + " "
+ 		reqCtx.logger.Error(err, prefix)
+-		status := fasthttp.StatusInternalServerError
+-		if errors.Is(err, errUnsatisfiableBounds) {
+-			status = fasthttp.StatusBadRequest
+-		}
+-		oaiError := api.NewError(prefix+err.Error(), status, nil)
+-		return nil, &oaiError
++		oaiServerError := api.NewError(prefix+err.Error(), fasthttp.StatusInternalServerError, nil)
++		return nil, &oaiServerError
+ 	}
+ 
+ 	numOfInputTokens := getNumberOfPromptTokens(req)

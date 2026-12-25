@@ -1,0 +1,39 @@
+diff --git a/pkg/api/audio_speech.go b/pkg/api/audio_speech.go
+index 30c80d2..fa55d8d 100644
+--- a/pkg/api/audio_speech.go
++++ b/pkg/api/audio_speech.go
+@@ -32,7 +32,7 @@ type AudioSpeechRequest struct {
+ 	// ResponseFormat is the audio encoding: mp3 (default), opus, aac, flac, wav, pcm.
+ 	ResponseFormat string `json:"response_format,omitempty"`
+ 	// Speed controls playback speed in the range [0.25, 4.0]. Default is 1.0.
+-	Speed *float64 `json:"speed,omitempty"`
++	Speed float64 `json:"speed,omitempty"`
+ 	// Stream enables streaming. When true the response is a series of SSE events
+ 	// (speech.audio.delta, speech.audio.done).
+ 	Stream bool `json:"stream,omitempty"`
+diff --git a/pkg/communication/http.go b/pkg/communication/http.go
+index 74f4488..46fe2db 100644
+--- a/pkg/communication/http.go
++++ b/pkg/communication/http.go
+@@ -1276,7 +1276,7 @@ func (c *Communication) HandleAudioSpeech(ctx *fasthttp.RequestCtx) {
+ 			return
+ 		}
+ 	}
+-	if req.Speed != nil && (*req.Speed < 0.25 || *req.Speed > 4.0) {
++	if req.Speed != 0 && (req.Speed < 0.25 || req.Speed > 4.0) {
+ 		errToSend := api.NewError("speed must be between 0.25 and 4.0", fasthttp.StatusBadRequest, nil)
+ 		c.sendError(ctx, &errToSend, false)
+ 		return
+diff --git a/pkg/tokenizer/test_utils.go b/pkg/tokenizer/test_utils.go
+index 55b3ce7..b08fc3d 100644
+--- a/pkg/tokenizer/test_utils.go
++++ b/pkg/tokenizer/test_utils.go
+@@ -160,7 +160,7 @@ func (tm *TokenizerManager) startRenderContainer(ctx context.Context, model stri
+ 			hostConfig.ExtraHosts = append(hostConfig.ExtraHosts,
+ 				testcontainers.HostInternal+":host-gateway")
+ 		}),
+-		testcontainers.WithWaitStrategy(
++		testcontainers.WithWaitStrategyAndDeadline(10*time.Minute,
+ 			wait.ForHTTP("/health").
+ 				WithPort("8000/tcp").
+ 				WithStartupTimeout(10*time.Minute),

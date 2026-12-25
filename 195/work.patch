@@ -1,0 +1,25 @@
+diff --git a/pkg/communication/http.go b/pkg/communication/http.go
+index 0a47de7..12852c2 100644
+--- a/pkg/communication/http.go
++++ b/pkg/communication/http.go
+@@ -1093,7 +1093,6 @@ func (c *Communication) HandleModels(ctx *fasthttp.RequestCtx) {
+ func (c *Communication) HandleError(ctx *fasthttp.RequestCtx, err error) {
+ 	c.logger.Error(err, "simulator server error")
+ 	if c.runtime.Config().EnableRequestIDHeaders {
+-		ensureRequestIDHeader(ctx)
+ 	}
+ }
+ 
+diff --git a/pkg/tokenizer/test_utils.go b/pkg/tokenizer/test_utils.go
+index 55b3ce7..b08fc3d 100644
+--- a/pkg/tokenizer/test_utils.go
++++ b/pkg/tokenizer/test_utils.go
+@@ -160,7 +160,7 @@ func (tm *TokenizerManager) startRenderContainer(ctx context.Context, model stri
+ 			hostConfig.ExtraHosts = append(hostConfig.ExtraHosts,
+ 				testcontainers.HostInternal+":host-gateway")
+ 		}),
+-		testcontainers.WithWaitStrategy(
++		testcontainers.WithWaitStrategyAndDeadline(10*time.Minute,
+ 			wait.ForHTTP("/health").
+ 				WithPort("8000/tcp").
+ 				WithStartupTimeout(10*time.Minute),

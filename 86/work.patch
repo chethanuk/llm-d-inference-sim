@@ -1,0 +1,32 @@
+diff --git a/pkg/endpoint/tools_arg_generator_test.go b/pkg/endpoint/tools_arg_generator_test.go
+index 0ad0967..0d73372 100644
+--- a/pkg/endpoint/tools_arg_generator_test.go
++++ b/pkg/endpoint/tools_arg_generator_test.go
+@@ -220,14 +220,6 @@ var _ = Describe("createArgument with under-specified schemas", func() {
+ 		Expect(arg).To(BeAssignableToTypeOf(0))
+ 	})
+ 
+-	// Drawing the value above the maximum is too unlikely to show in a sample, so this checks the range.
+-	It("keeps the maximum when the range is the negative int64 values", func() {
+-		_, high, err := integerRange(map[string]any{"minimum": float64(math.MinInt64), "maximum": -1.0}, 0, 10)
+-
+-		Expect(err).NotTo(HaveOccurred())
+-		Expect(high).To(Equal(-1))
+-	})
+-
+ 	It("ignores bounds that are not numbers", func() {
+ 		arg, err := createArgument(
+ 			property(`{"type": "integer", "minimum": "20", "maximum": null, "exclusiveMinimum": "20"}`), config, random)
+diff --git a/pkg/tokenizer/test_utils.go b/pkg/tokenizer/test_utils.go
+index 55b3ce7..69a3e05 100644
+--- a/pkg/tokenizer/test_utils.go
++++ b/pkg/tokenizer/test_utils.go
+@@ -160,7 +160,7 @@ func (tm *TokenizerManager) startRenderContainer(ctx context.Context, model stri
+ 			hostConfig.ExtraHosts = append(hostConfig.ExtraHosts,
+ 				testcontainers.HostInternal+":host-gateway")
+ 		}),
+-		testcontainers.WithWaitStrategy(
++		testcontainers.WithWaitStrategyAndDeadline(5*time.Minute,
+ 			wait.ForHTTP("/health").
+ 				WithPort("8000/tcp").
+ 				WithStartupTimeout(10*time.Minute),

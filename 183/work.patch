@@ -1,0 +1,29 @@
+diff --git a/pkg/communication/http.go b/pkg/communication/http.go
+index 74f4488..f3f6bfe 100644
+--- a/pkg/communication/http.go
++++ b/pkg/communication/http.go
+@@ -1276,11 +1276,6 @@ func (c *Communication) HandleAudioSpeech(ctx *fasthttp.RequestCtx) {
+ 			return
+ 		}
+ 	}
+-	if req.Speed != nil && (*req.Speed < 0.25 || *req.Speed > 4.0) {
+-		errToSend := api.NewError("speed must be between 0.25 and 4.0", fasthttp.StatusBadRequest, nil)
+-		c.sendError(ctx, &errToSend, false)
+-		return
+-	}
+ 
+ 	c.addResponseHeaders(ctx, c.getRequestID(ctx))
+ 
+diff --git a/pkg/tokenizer/test_utils.go b/pkg/tokenizer/test_utils.go
+index 55b3ce7..b08fc3d 100644
+--- a/pkg/tokenizer/test_utils.go
++++ b/pkg/tokenizer/test_utils.go
+@@ -160,7 +160,7 @@ func (tm *TokenizerManager) startRenderContainer(ctx context.Context, model stri
+ 			hostConfig.ExtraHosts = append(hostConfig.ExtraHosts,
+ 				testcontainers.HostInternal+":host-gateway")
+ 		}),
+-		testcontainers.WithWaitStrategy(
++		testcontainers.WithWaitStrategyAndDeadline(10*time.Minute,
+ 			wait.ForHTTP("/health").
+ 				WithPort("8000/tcp").
+ 				WithStartupTimeout(10*time.Minute),

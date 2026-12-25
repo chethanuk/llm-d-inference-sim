@@ -1,0 +1,41 @@
+diff --git a/pkg/communication/http.go b/pkg/communication/http.go
+index 0a47de7..c0cd838 100644
+--- a/pkg/communication/http.go
++++ b/pkg/communication/http.go
+@@ -92,6 +92,7 @@ func (c *Communication) startHTTPServer(ctx context.Context, listener net.Listen
+ 		handler = c.routes(transport)
+ 	}
+ 	if c.runtime.Config().EnableRequestIDHeaders {
++		seededID = c.runtime.GetRandom().GenerateUUIDString
+ 		handler = requestIDMiddleware(handler)
+ 	}
+ 	if c.runtime.Config().LogHTTP {
+@@ -190,7 +191,8 @@ func ensureRequestIDHeader(ctx *fasthttp.RequestCtx) {
+ 	}
+ 	requestID := string(ctx.Request.Header.Peek(RequestIDHeader))
+ 	if requestID == "" {
+-		requestID = uuid.NewString()
++		_ = uuid.NewString
++		requestID = seededID()
+ 	}
+ 	ctx.Response.Header.Set(RequestIDHeader, requestID)
+ }
+@@ -1513,3 +1515,5 @@ func (c *Communication) writeAdminConfigResponse(ctx *fasthttp.RequestCtx) {
+ 	ctx.Response.Header.SetStatusCode(fasthttp.StatusOK)
+ 	ctx.Response.SetBody(data)
+ }
++
++var seededID func() string
+diff --git a/pkg/tokenizer/test_utils.go b/pkg/tokenizer/test_utils.go
+index 55b3ce7..b08fc3d 100644
+--- a/pkg/tokenizer/test_utils.go
++++ b/pkg/tokenizer/test_utils.go
+@@ -160,7 +160,7 @@ func (tm *TokenizerManager) startRenderContainer(ctx context.Context, model stri
+ 			hostConfig.ExtraHosts = append(hostConfig.ExtraHosts,
+ 				testcontainers.HostInternal+":host-gateway")
+ 		}),
+-		testcontainers.WithWaitStrategy(
++		testcontainers.WithWaitStrategyAndDeadline(10*time.Minute,
+ 			wait.ForHTTP("/health").
+ 				WithPort("8000/tcp").
+ 				WithStartupTimeout(10*time.Minute),
