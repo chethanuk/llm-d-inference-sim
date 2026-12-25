@@ -357,6 +357,8 @@ var _ = Describe("Simulator metrics", Ordered, withEngine(vllmEngine, func() {
 				map[string]int{"stop": 0, "length": 0, "abort": 0, "error": 0, "repetition": 0}),
 			Entry("fake metrics at startup", `{"request-success-total":{"stop":5,"abort":2}}`, "",
 				map[string]int{"stop": 5, "length": 0, "abort": 2, "error": 0, "repetition": 0}),
+			Entry("fake metrics at startup without request-success-total", `{"running-requests":3}`, "",
+				map[string]int{"stop": 0, "length": 0, "abort": 0, "error": 0, "repetition": 0}),
 			Entry("fake metrics enabled through /admin/config", "", `{"request-success-total":{"stop":5,"error":1,"repetition":3}}`,
 				map[string]int{"stop": 5, "length": 0, "abort": 0, "error": 1, "repetition": 3}),
 		)
