@@ -18,8 +18,10 @@ package tests
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/llm-d/llm-d-inference-sim/pkg/common"
 	"github.com/llm-d/llm-d-inference-sim/pkg/engine"
@@ -78,5 +80,33 @@ var _ = Describe("configuration manifests", func() {
 				Expect(err).NotTo(HaveOccurred(), "failed to load %s under the %s engine", path, engineName)
 			}
 		}
+	})
+
+	It("loads the configuration the Helm chart renders by default", func() {
+		if _, err := exec.LookPath("helm"); err != nil {
+			Skip("requires the helm binary")
+		}
+		rendered, err := exec.Command("helm", "template", "sim", "../../helm/llm-d-inference-sim",
+			"--show-only", "templates/configmap.yaml").Output()
+		Expect(err).NotTo(HaveOccurred())
+
+		var configMap struct {
+			Data map[string]string `yaml:"data"`
+		}
+		Expect(yaml.Unmarshal(rendered, &configMap)).To(Succeed())
+
+		// The chart starts the simulator with --config only.
+		oldArgs := os.Args
+		defer func() { os.Args = oldArgs }()
+		os.Args = []string{"cmd", "--config",
+			common.WriteConfigFile(GinkgoT().TempDir(), configMap.Data["config.yaml"])}
+
+		eng, err := resolveEngine()
+		Expect(err).NotTo(HaveOccurred())
+		config, err := common.ParseCommandParamsAndLoadConfig(eng)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(config.Latencies.TimeToFirstToken).To(Equal(500 * time.Millisecond))
+		Expect(config.Latencies.InterTokenLatency).To(Equal(50 * time.Millisecond))
+		Expect(config.Latencies.KVCacheTransferLatency).To(Equal(50 * time.Millisecond))
 	})
 })
