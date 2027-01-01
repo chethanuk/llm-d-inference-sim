@@ -741,14 +741,22 @@ func rejectUnknownYAMLKeys(raw map[string]any, engineName string) error {
 var plainYAMLKey = regexp.MustCompile(`^[\w.:-]+$`)
 
 // unknownYAMLKeys returns, sorted and prefixed with prefix, the keys of block
-// that t or a struct nested in t has no yaml tag for. A block that is not a map,
-// or a t that is not a struct, has none.
+// that t or a struct nested in t has no yaml tag for. Only a map read into a
+// struct, or a list of them, can have any.
 func unknownYAMLKeys(block any, t reflect.Type, prefix string) []string {
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	// Reflection, since a map with a non-string key decodes to map[any]any.
 	m := reflect.ValueOf(block)
+	if m.Kind() == reflect.Slice && t.Kind() == reflect.Slice {
+		var unknown []string
+		for i := range m.Len() {
+			entry := fmt.Sprintf("%s[%d].", strings.TrimSuffix(prefix, "."), i)
+			unknown = append(unknown, unknownYAMLKeys(m.Index(i).Interface(), t.Elem(), entry)...)
+		}
+		return unknown
+	}
 	if m.Kind() != reflect.Map || t.Kind() != reflect.Struct {
 		return nil
 	}

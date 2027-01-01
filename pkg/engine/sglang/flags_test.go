@@ -109,6 +109,22 @@ var _ = Describe("Configuration", func() {
 		Entry("directly in the block", "fake-metrics:\n  waiting-requests: 5\n", "fake-metrics.waiting-requests"),
 		Entry("in a metric split by streaming", "fake-metrics:\n  num-requests-total:\n    streming: 5\n",
 			"fake-metrics.num-requests-total.streming"),
+		Entry("next to the ignored lorametrics", "fake-metrics:\n  lorametrics: []\n  waiting-requests: 5\n", "fake-metrics.waiting-requests"),
+	)
+
+	DescribeTable("should ignore fake-metrics.lorametrics",
+		func(lorametrics string) {
+			load := func(body string) common.FakeMetrics {
+				config, err := createSimConfig([]string{"cmd", "--model", common.TestModelName, "--enable-metrics",
+					"--config", writeConfig(body)})
+				Expect(err).NotTo(HaveOccurred())
+				return config.FakeMetrics
+			}
+			body := "fake-metrics:\n  running-requests: 5\n"
+			Expect(load(body + lorametrics)).To(Equal(load(body)))
+		},
+		Entry("with entries", "  lorametrics:\n  - runningloras: lora1\n    timestamp: 5\n"),
+		Entry("with an unknown key in an entry", "  lorametrics:\n  - runninglora: lora1\n"),
 	)
 
 	// The same settings on the command line, for the symmetry the report above is

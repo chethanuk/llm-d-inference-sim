@@ -1635,6 +1635,8 @@ var _ = Describe("unclaimed YAML keys", func() {
 		Entry("kvcache", "kvcache:\n  blok-size: 16\n", "kvcache.blok-size"),
 		Entry("fake-metrics", "fake-metrics:\n  running-request: 5\n", "fake-metrics.running-request"),
 		Entry("fake-metrics, close to the alternative spelling of loras", "fake-metrics:\n  lorametric: []\n", "fake-metrics.lorametric"),
+		Entry("a fake-metrics.lorametrics entry", "fake-metrics:\n  lorametrics:\n  - runningloras: lora1\n  - runningloras: lora2\n    waitinglora: lora3\n",
+			"fake-metrics.lorametrics[1].waitinglora"),
 	)
 
 	DescribeTable("applies fake-metrics.lorametrics, which takes maps rather than JSON strings",
@@ -1649,6 +1651,15 @@ var _ = Describe("unclaimed YAML keys", func() {
 		Entry("on its own", "", "lora1"),
 		Entry("overridden by loras", "  loras:\n  - '{\"running\":\"lora3\",\"waiting\":\"\",\"timestamp\":6}'\n", "lora3"),
 	)
+
+	It("does not report the labels of a fake metric as unknown keys", func() {
+		config, err := createSimConfig([]string{"cmd", "--config", writeConfig("model: test-model\nfake-metrics:\n" +
+			"  request-success-total:\n    tool_calls: 7\n  prompt-tokens-by-source:\n    local_compute: 9\n")})
+		Expect(err).NotTo(HaveOccurred())
+		fm := config.FakeMetrics.(*VLLMFakeMetrics)
+		Expect(fm.RequestSuccessTotal).To(HaveKeyWithValue("tool_calls", int64(7)))
+		Expect(fm.PromptTokensBySource).To(HaveKeyWithValue("local_compute", int64(9)))
+	})
 })
 
 var _ = Describe("Setting names", func() {
