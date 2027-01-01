@@ -807,6 +807,8 @@ var _ = Describe("unknown keys in a nested YAML block", func() {
 		Entry("a missing space after the colon", "dataset: {dataset-url:https://host/data}\n", "dataset.<not a plain key>"),
 		Entry("a comma inside a URL", "dataset: {dataset-url: https://user:a,b@host/data}\n", "dataset.<not a plain key>"),
 		Entry("a URL as a key with a value", "dataset: {\"https://user:pass@host/data\": 1}\n", "dataset.<not a plain key>"),
+		Entry("an empty key", "\"\": 1\n", "<not a plain key>"),
+		Entry("a dash key", "\"-\": 1\n", "-"),
 		Entry("a typo with no value", "dataset:\n  no-such-key:\n", "dataset.no-such-key"),
 		Entry("a key with a colon in it", "dataset:\n  vllm:no-such-key: 1\n", "dataset.vllm:no-such-key"),
 	)
