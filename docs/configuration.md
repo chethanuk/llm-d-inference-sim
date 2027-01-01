@@ -85,7 +85,7 @@ All latency-related parameters are defined in duration format, e.g., 100ms. Inte
 
 - `latency-calculator`: specifies the latency calculator for prefill time. Supported values are `constant` and `per-token`; see [Latency Simulation](latency-simulation.md) for details on each. Leaving this field unset (or setting it to `""`) activates a legacy precedence-based mode — retained for backward compatibility, but using `constant` or `per-token` explicitly is recommended. This is a top-level flag; it is not nested under `latencies:`.
 
-Command-line flag names for the remaining latency parameters are as listed below. In a YAML config file, these settings may be nested under a top-level `latencies:` key using the same key names; the old flat top-level keys are still accepted for backward compatibility.
+Command-line flag names for the remaining latency parameters are as listed below. In a YAML config file, these settings (all except `kv-lease-duration`, `kv-lease-expired-policy` and `seed`, which stay top-level) may be nested under a top-level `latencies:` key using the same key names; the old flat top-level keys are still accepted for backward compatibility.
 
 > **Deprecated:** the flat top-level latency keys in a YAML config file are preserved for backward compatibility and will be removed in release v0.13.0; new config files should nest these settings under a top-level `latencies:` key instead.
 
@@ -238,7 +238,7 @@ Command-line flag names are as listed below. In a YAML config file, these settin
 - `max-cpu-loras`: maximum number of LoRAs to store in CPU memory, optional, must be >= than max-loras, default is max-loras
 
 #### KV cache
-Command-line flag names are as listed below. In a YAML config file, these settings (all except `global-cache-hit-threshold`, which stays top-level) may be nested under a top-level `kvcache:` key using the same key names; the old flat top-level keys are still accepted for backward compatibility. See [KV Cache Guide](kv-cache.md#configuration-options) for an example.
+Command-line flag names are as listed below. In a YAML config file, these settings (all except `global-cache-hit-threshold` and `kv-events-config`, which stay top-level) may be nested under a top-level `kvcache:` key using the same key names; the old flat top-level keys are still accepted for backward compatibility. See [KV Cache Guide](kv-cache.md#configuration-options) for an example.
 
 > **Deprecated:** the flat top-level KV-cache keys in a YAML config file are preserved for backward compatibility and will be removed in release v0.13.0; new config files should nest these settings under a top-level `kvcache:` key instead.
 
