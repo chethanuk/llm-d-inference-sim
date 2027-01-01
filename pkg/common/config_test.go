@@ -801,6 +801,8 @@ var _ = Describe("unknown keys in a nested YAML block", func() {
 		Entry("ssl", "ssl:\n  no-such-key: 1\n", "ssl.no-such-key"),
 		Entry("beside a known key", "ssl:\n  self-signed-certs: true\n  no-such-key: 1\n", "ssl.no-such-key"),
 		Entry("a key that is not a string", "ssl:\n  1: x\n", "ssl.1"),
+		Entry("seed in another block", "ssl:\n  seed: 1\n", "ssl.seed"),
+		Entry("a top-level key named latencies.seed", "latencies.seed: 1\n", "latencies.seed"),
 		Entry("several, sorted, with a top-level one", "ssl:\n  b: 1\n  a: 1\nprot: 1\n", "prot, ssl.a, ssl.b"),
 		Entry("a missing space after the colon", "dataset: {dataset-url:https://host/data}\n", "dataset.<not a plain key>"),
 		Entry("a comma inside a URL", "dataset: {dataset-url: https://user:a,b@host/data}\n", "dataset.<not a plain key>"),
