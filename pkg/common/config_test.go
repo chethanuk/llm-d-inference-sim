@@ -818,6 +818,22 @@ var _ = Describe("unknown keys in a nested YAML block", func() {
 		Entry("in a block that is not a map", "ssl: no-such-key\n"),
 	)
 
+	DescribeTable("accept seed inside latencies without applying it",
+		func(body string) {
+			config, err := parseArgs([]string{"cmd", "--config", writeConfig("model: test-model\nseed: 7\n" + body)})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(config.Seed).To(Equal(int64(7)))
+			Expect(config.Latencies.TimeToFirstToken).To(Equal(time.Second))
+		},
+		Entry("a number", "latencies:\n  time-to-first-token: 1s\n  seed: 42\n"),
+		Entry("no value", "latencies:\n  time-to-first-token: 1s\n  seed:\n"),
+	)
+
+	It("still names other unknown keys beside a nested seed", func() {
+		_, err := parseArgs([]string{"cmd", "--config", writeConfig("model: test-model\nlatencies:\n  seed: 42\n  sead: 1\n")})
+		Expect(err).To(MatchError(HaveSuffix("configuration key(s): latencies.sead")))
+	})
+
 	It("does not reject an empty block", func() {
 		_, err := parseArgs([]string{"cmd", "--config", writeConfig("model: test-model\nlatencies:\n  # commented out\n")})
 		Expect(err).NotTo(HaveOccurred())

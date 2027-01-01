@@ -1634,6 +1634,20 @@ var _ = Describe("unclaimed YAML keys", func() {
 		Entry("lora", "lora:\n  max-lora: 2\n", "lora.max-lora"),
 		Entry("kvcache", "kvcache:\n  blok-size: 16\n", "kvcache.blok-size"),
 		Entry("fake-metrics", "fake-metrics:\n  running-request: 5\n", "fake-metrics.running-request"),
+		Entry("fake-metrics, close to the alternative spelling of loras", "fake-metrics:\n  lorametric: []\n", "fake-metrics.lorametric"),
+	)
+
+	DescribeTable("applies fake-metrics.lorametrics, which takes maps rather than JSON strings",
+		func(extra string, expectedRunning string) {
+			config, err := createSimConfig([]string{"cmd", "--config", writeConfig("model: test-model\nfake-metrics:\n" +
+				"  lorametrics:\n  - runningloras: lora1\n    waitingloras: lora2\n    timestamp: 5\n" + extra)})
+			Expect(err).NotTo(HaveOccurred())
+			loras := config.FakeMetrics.(*VLLMFakeMetrics).LoraMetrics
+			Expect(loras).To(HaveLen(1))
+			Expect(loras[0].RunningLoras).To(Equal(expectedRunning))
+		},
+		Entry("on its own", "", "lora1"),
+		Entry("overridden by loras", "  loras:\n  - '{\"running\":\"lora3\",\"waiting\":\"\",\"timestamp\":6}'\n", "lora3"),
 	)
 })
 

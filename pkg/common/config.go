@@ -731,6 +731,9 @@ func rejectUnknownYAMLKeys(raw map[string]any, engineName string) error {
 	// The engine-owned groups are tagged yaml:"-" in Configuration, so they count
 	// as unknown by construction; the engine claims them by consuming them.
 	unknown := unknownYAMLKeys(raw, reflect.TypeOf(Configuration{}), "")
+	// The v1.0.2 and v1.1.0 docs allowed seed inside latencies, where it has no
+	// effect. Such a file must keep loading.
+	unknown = slices.DeleteFunc(unknown, func(key string) bool { return key == "latencies.seed" })
 	if len(unknown) == 0 {
 		return nil
 	}

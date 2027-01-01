@@ -85,7 +85,7 @@ All latency-related parameters are defined in duration format, e.g., 100ms. Inte
 
 - `latency-calculator`: specifies the latency calculator for prefill time. Supported values are `constant` and `per-token`; see [Latency Simulation](latency-simulation.md) for details on each. Leaving this field unset (or setting it to `""`) activates a legacy precedence-based mode — retained for backward compatibility, but using `constant` or `per-token` explicitly is recommended. This is a top-level flag; it is not nested under `latencies:`.
 
-Command-line flag names for the remaining latency parameters are as listed below. In a YAML config file, these settings (all except `kv-lease-duration`, `kv-lease-expired-policy` and `seed`, which stay top-level) may be nested under a top-level `latencies:` key using the same key names; the old flat top-level keys are still accepted for backward compatibility.
+Command-line flag names for the remaining latency parameters are as listed below. In a YAML config file, these settings (all except `kv-lease-duration`, `kv-lease-expired-policy` and `seed`, which stay top-level) may be nested under a top-level `latencies:` key using the same key names. A nested `seed` is accepted but has no effect. The old flat top-level keys are still accepted for backward compatibility.
 
 > **Deprecated:** the flat top-level latency keys in a YAML config file are preserved for backward compatibility and will be removed in release v0.13.0; new config files should nest these settings under a top-level `latencies:` key instead.
 
