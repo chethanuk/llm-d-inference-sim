@@ -224,9 +224,12 @@ func claimYAMLKeys(cfg *common.Configuration, rawYAML map[string]any) error {
 	// reporting fake metrics suppresses every real metric, so a block with
 	// everything commented out must not turn them on.
 	if v, ok := rawYAML["fake-metrics"]; ok && v != nil {
-		if block, ok := v.(map[string]any); ok {
-			// This engine has no LoRA metrics and has always ignored this key. A
-			// file that holds it must keep loading.
+		// This engine has no LoRA metrics and has always ignored this key. A file
+		// that holds it must keep loading.
+		switch block := v.(type) {
+		case map[string]any:
+			delete(block, "lorametrics")
+		case map[any]any: // a block with a non-string key
 			delete(block, "lorametrics")
 		}
 		fm := &SGLangFakeMetrics{}

@@ -749,8 +749,8 @@ func unknownYAMLKeys(block any, t reflect.Type, prefix string) []string {
 	}
 	// Reflection, since a map with a non-string key decodes to map[any]any.
 	m := reflect.ValueOf(block)
+	var unknown []string
 	if m.Kind() == reflect.Slice && t.Kind() == reflect.Slice {
-		var unknown []string
 		for i := range m.Len() {
 			entry := fmt.Sprintf("%s[%d].", strings.TrimSuffix(prefix, "."), i)
 			unknown = append(unknown, unknownYAMLKeys(m.Index(i).Interface(), t.Elem(), entry)...)
@@ -767,7 +767,6 @@ func unknownYAMLKeys(block any, t reflect.Type, prefix string) []string {
 			fields[key] = f.Type
 		}
 	}
-	var unknown []string
 	for iter := m.MapRange(); iter.Next(); {
 		key := fmt.Sprint(iter.Key().Interface())
 		if fieldType, ok := fields[key]; ok {

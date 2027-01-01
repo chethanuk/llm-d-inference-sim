@@ -110,6 +110,7 @@ var _ = Describe("Configuration", func() {
 		Entry("in a metric split by streaming", "fake-metrics:\n  num-requests-total:\n    streming: 5\n",
 			"fake-metrics.num-requests-total.streming"),
 		Entry("next to the ignored lorametrics", "fake-metrics:\n  lorametrics: []\n  waiting-requests: 5\n", "fake-metrics.waiting-requests"),
+		Entry("not a string, next to the ignored lorametrics", "fake-metrics:\n  lorametrics: []\n  1: x\n", "fake-metrics.1"),
 	)
 
 	DescribeTable("should ignore fake-metrics.lorametrics",
