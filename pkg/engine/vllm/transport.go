@@ -17,9 +17,8 @@ limitations under the License.
 package vllm
 
 import (
-	"time"
-
 	"github.com/buaazp/fasthttprouter"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	"github.com/valyala/fasthttp"
 	"google.golang.org/grpc"
 
@@ -27,14 +26,13 @@ import (
 	"github.com/llm-d/llm-d-inference-sim/pkg/common"
 	"github.com/llm-d/llm-d-inference-sim/pkg/communication"
 	"github.com/llm-d/llm-d-inference-sim/pkg/communication/grpc/pb"
-	"github.com/llm-d/llm-d-inference-sim/pkg/endpoint"
 )
 
 // BindHTTP registers the vLLM-specific HTTP routes on r, on top of the
 // common routes comm's own HTTP server already registers.
 func (Engine) BindHTTP(r *fasthttprouter.Router, comm *communication.Communication) {
-	r.POST("/v1/systemone", comm.DecisionHandler(endpoint.SystemOneProtocol, systemOneResponse, nil))
-	r.POST("/v1/decisions", comm.HandleDecisions)
+	r.POST("/v1/systemone", comm.DecisionHandler(NewSystemOneProtocol, nil))
+	r.POST("/v1/decisions", comm.DecisionHandler(NewDecisionsProtocol, nil))
 	r.POST("/inference/v1/generate", comm.HandleGenerate)
 	r.POST("/v1/chat/completions/render", comm.HandleChatCompletionsRender)
 	r.POST("/v1/completions/render", comm.HandleTextCompletionsRender)
@@ -47,6 +45,7 @@ func (Engine) BindHTTP(r *fasthttprouter.Router, comm *communication.Communicati
 	r.POST("/v1/completions/derender", comm.HandleTextCompletionsDerender)
 	r.POST("/v1/load_lora_adapter", comm.HandleLoadLora)
 	r.POST("/v1/unload_lora_adapter", comm.HandleUnloadLora)
+	r.POST("/detokenize", comm.HandleDetokenize)
 	// emulates vLLM's Mooncake bootstrap endpoint on the prefill pod; the routing sidecar queries it to resolve remote engine ids
 	r.GET("/query", comm.HandleMooncakeQuery)
 	r.POST("/sleep", comm.HandleSleep)
@@ -54,35 +53,47 @@ func (Engine) BindHTTP(r *fasthttprouter.Router, comm *communication.Communicati
 	r.GET("/is_sleeping", comm.HandleIsSleeping)
 }
 
-func systemOneResponse(req *endpoint.DecisionRequest, model string, usage api.OpenAIDecisionUsage) any {
-	answers, diagnostics := req.SystemOneAnswers()
-	return api.SystemOneResponse{
-		ID:          "decision-" + req.GetRequestID(),
-		Object:      "structured_decision",
-		Created:     time.Now().Unix(),
-		Model:       model,
-		Answers:     answers,
-		Diagnostics: diagnostics,
-		Usage:       usage.DecisionUsage,
-	}
-}
-
 // BindGRPC registers comm as the vLLM gRPC engine service on server.
 func (Engine) BindGRPC(server *grpc.Server, comm *communication.Communication) bool {
 	pb.RegisterVllmEngineServer(server, comm)
+	vllmpb.RegisterInferenceServer(server, communication.NewInferenceServer(comm))
 	return true
 }
 
 // ErrorBody frames err the way vLLM does: wrapped under an "error" key as the
 // OpenAI API specifies, on every route but the Messages API's. There vLLM
-// translates the same error object into the Anthropic envelope field by field,
-// keeping its own error-type spelling rather than mapping it to Anthropic's
-// vocabulary.
+// answers in the Anthropic envelope, with the error type translated from the
+// status code into Anthropic's vocabulary.
 func (Engine) ErrorBody(err api.Error, route api.ErrorRoute) any {
 	if route == api.ErrorRouteMessages {
-		return api.NewMessagesErrorResponse(err.Type, err.Message)
+		return api.NewMessagesErrorResponse(messagesErrorType(err.Code), err.Message)
 	}
 	return api.ErrorResponse{Error: err}
+}
+
+// messagesErrorTypes is vLLM's status-to-type table for the Messages API
+// (translate_error_type in vllm/entrypoints/anthropic/protocol.py).
+var messagesErrorTypes = map[int]string{
+	fasthttp.StatusBadRequest:            "invalid_request_error",
+	fasthttp.StatusUnauthorized:          "authentication_error",
+	fasthttp.StatusForbidden:             "permission_error",
+	fasthttp.StatusNotFound:              "not_found_error",
+	fasthttp.StatusRequestEntityTooLarge: "request_too_large",
+	fasthttp.StatusTooManyRequests:       "rate_limit_error",
+	fasthttp.StatusServiceUnavailable:    "overloaded_error",
+}
+
+// messagesErrorType is the Messages API error type vLLM reports for a status:
+// the table's entry, else api_error for a server error and invalid_request_error
+// for any other status.
+func messagesErrorType(code int) string {
+	if t, ok := messagesErrorTypes[code]; ok {
+		return t
+	}
+	if code >= fasthttp.StatusInternalServerError {
+		return "api_error"
+	}
+	return "invalid_request_error"
 }
 
 // StreamErrorBody frames a streaming error frame the same way ErrorBody does:
@@ -100,9 +111,48 @@ func (Engine) DecorateChatChoice(choice api.ChatRespChoice) api.ChatRespChoice {
 // "reasoning_content" alongside it.
 func (Engine) ReasoningFieldName() string { return api.ReasoningField }
 
+// DataParallelRankLabel reports "engine", the label vLLM puts the engine
+// index of each series under.
+func (Engine) DataParallelRankLabel() string { return "engine" }
+
+// DataParallelRankRoutes lists the routes on which vLLM's Rust frontend reads
+// the rank header: generation, decisions and render.
+func (Engine) DataParallelRankRoutes() []string {
+	return []string{
+		"/v1/chat/completions",
+		"/v1/completions",
+		"/v1/responses",
+		"/v1/messages",
+		"/v1/messages/count_tokens",
+		"/v1/decisions",
+		"/v1/systemone",
+		"/inference/v1/generate",
+		"/v1/chat/completions/render",
+		"/v1/completions/render",
+		"/v1/responses/render",
+		"/v1/messages/render",
+	}
+}
+
+// DataParallelRank reads the rank header, whatever the route.
+func (Engine) DataParallelRank(_ string, req *fasthttp.Request, cfg *common.Configuration) (*int, *api.Error) {
+	return communication.RankFromHeader(req, cfg.DPSize)
+}
+
 // ChatReasoningUsage is false: vLLM puts the reasoning-token count in a
 // chat-completion usage only under --enable-reasoning-parser.
 func (Engine) ChatReasoningUsage() bool { return false }
+
+// ChatReturnTokenIDs is true: vLLM's chat completions honor return_token_ids,
+// with the prompt ids at the top level and the output ids on each choice.
+func (Engine) ChatReturnTokenIDs() bool { return true }
+
+// ForwardedPromptTokenIDs follows --enable-prompt-token-ids: with it, vLLM
+// uses a chat completion's kv_transfer_params.prompt_token_ids as the prompt,
+// without rendering the messages.
+func (Engine) ForwardedPromptTokenIDs(cfg *common.Configuration) bool {
+	return cfg.EnablePromptTokenIDs
+}
 
 // DecorateChatChunkChoice adds no fields: vLLM has no equivalent of sglang's
 // matched_stop.
@@ -110,12 +160,24 @@ func (Engine) DecorateChatChunkChoice(choice api.ChatRespChunkChoice) api.ChatRe
 	return choice
 }
 
+func (Engine) AcceptsEchoOnly() bool { return true }
+
 // EmptyModelNotFound is false: vLLM serves an empty model as the served model.
 func (Engine) EmptyModelNotFound(api.ErrorRoute) bool { return false }
+
+// ReadsRequestIDHeader is false only for the Responses API, whose ID vLLM takes
+// from the request_id body field.
+func (Engine) ReadsRequestIDHeader(route api.ErrorRoute) bool {
+	return route != api.ErrorRouteResponses
+}
 
 // QueueFullStatus is 429. vLLM has no waiting-queue limit, so the status is the
 // simulator's own.
 func (Engine) QueueFullStatus() int { return fasthttp.StatusTooManyRequests }
+
+// QueuesKVTransfer is true: vLLM's scheduler counts a request in
+// WAITING_FOR_REMOTE_KVS as waiting, and it takes no running slot.
+func (Engine) QueuesKVTransfer() bool { return true }
 
 // StreamErrorInBand is false: a streaming request that fails before producing
 // content gets the error's own status.

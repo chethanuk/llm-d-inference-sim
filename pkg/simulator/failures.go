@@ -65,11 +65,6 @@ func getRandomFailure(config *common.Configuration, random *common.Random) api.E
 		availableFailures = config.FailureTypes
 	}
 
-	if len(availableFailures) == 0 {
-		// Fallback to server_error if no valid types
-		return predefinedFailures[common.FailureTypeServerError]
-	}
-
 	randomIndex := random.RandomInt(0, len(availableFailures)-1)
 	randomType := availableFailures[randomIndex]
 
@@ -82,6 +77,27 @@ func getRandomFailure(config *common.Configuration, random *common.Random) api.E
 	}
 
 	return failure
+}
+
+// getStreamFailure returns the mid-stream failure to inject into a streamed
+// response, or nil: a draw against the stream failure rate, then a type and
+// the number of tokens to stream first.
+func getStreamFailure(config *common.Configuration, random *common.Random) *api.StreamFailure {
+	if config.StreamFailureInjectionRate == 0 || random.RandomInt(1, 100) > config.StreamFailureInjectionRate {
+		return nil
+	}
+	types := config.StreamFailureTypes
+	if len(types) == 0 {
+		types = common.ValidStreamFailureTypes
+	}
+	failure := api.StreamFailure{
+		Type:        types[random.RandomInt(0, len(types)-1)],
+		AfterTokens: config.StreamFailureAfterTokens,
+	}
+	if config.StreamFailureAfterTokensMax != 0 {
+		failure.AfterTokens = random.RandomInt(config.StreamFailureAfterTokens, config.StreamFailureAfterTokensMax)
+	}
+	return &failure
 }
 
 func stringPtr(s string) *string {

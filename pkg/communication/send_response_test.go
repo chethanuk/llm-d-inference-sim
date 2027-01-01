@@ -23,6 +23,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr/funcr"
 	. "github.com/onsi/ginkgo/v2"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/llm-d/llm-d-inference-sim/pkg/api"
 	"github.com/llm-d/llm-d-inference-sim/pkg/common"
+	"github.com/llm-d/llm-d-inference-sim/pkg/common/tracing"
 	"github.com/llm-d/llm-d-inference-sim/pkg/endpoint"
 	"github.com/llm-d/llm-d-inference-sim/pkg/kvcache"
 	"github.com/llm-d/llm-d-inference-sim/pkg/metrics"
@@ -52,9 +54,15 @@ func (stubEngine) NewKVEventEncoder(_ common.Configuration) (kvcache.EventEncode
 	return nil, nil
 }
 
+func (stubEngine) NewRequestTracer(common.Configuration) (tracing.RequestTracer, error) {
+	return nil, nil
+}
+
 func (stubEngine) NewFakeMetrics() common.FakeMetrics { return nil }
 
 func (stubEngine) QueueFullStatus() int { return fasthttp.StatusTooManyRequests }
+
+func (stubEngine) QueuesKVTransfer() bool { return true }
 
 func (stubEngine) EmbeddingInputLimit(_ *api.EmbeddingRequest, _ int) (func(int, bool) (int, *api.Error), *api.Error) {
 	return func(tokenCount int, _ bool) (int, *api.Error) { return tokenCount, nil }, nil
@@ -170,7 +178,7 @@ var _ = Describe("sendStream missing-choice guard", func() {
 		httpCtx.SetStatusCode(fasthttp.StatusOK)
 		httpCtx.SetContentType("text/event-stream")
 
-		c.sendStream(httpCtx, filtered, &textComplHTTPRespBuilder{transport: c.transport}, numChoices, first, func() {})
+		c.sendStream(httpCtx, filtered, &textComplHTTPRespBuilder{transport: c.transport}, numChoices, first, nil, func() {})
 
 		body, err := io.ReadAll(httpCtx.Response.BodyStream())
 		Expect(err).NotTo(HaveOccurred())
@@ -225,7 +233,7 @@ var _ = Describe("sendStream client disconnect", func() {
 		httpCtx.SetContentType("text/event-stream")
 
 		aborted := make(chan struct{})
-		c.sendStream(httpCtx, buffered, &textComplHTTPRespBuilder{transport: c.transport}, numChoices, first,
+		c.sendStream(httpCtx, buffered, &textComplHTTPRespBuilder{transport: c.transport}, numChoices, first, nil,
 			func() { close(aborted) })
 
 		// The goroutine is blocked writing the first chunk into the pipe, since
@@ -279,7 +287,7 @@ var _ = Describe("sendStream sub-request error", func() {
 		c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
 		httpCtx := &fasthttp.RequestCtx{}
 		aborted := make(chan struct{})
-		c.sendStream(httpCtx, pending, &textComplHTTPRespBuilder{transport: c.transport}, numChoices, first,
+		c.sendStream(httpCtx, pending, &textComplHTTPRespBuilder{transport: c.transport}, numChoices, first, nil,
 			func() { close(aborted) })
 
 		body, err := io.ReadAll(httpCtx.Response.BodyStream())
@@ -324,7 +332,7 @@ var _ = Describe("handleStream first-response error", func() {
 		c := &Communication{logger: klog.Background(), transport: transport}
 		httpCtx := &fasthttp.RequestCtx{}
 		httpCtx.Request.SetRequestURI("/v1/messages")
-		handedOff := c.handleStream(httpCtx, failed(), &textComplHTTPRespBuilder{transport: transport}, 1, func() {})
+		handedOff := c.handleStream(httpCtx, failed(), &textComplHTTPRespBuilder{transport: transport}, 1, nil, func() {})
 
 		Expect(transport.asked).To(Equal(1))
 		Expect(transport.code).To(Equal(fasthttp.StatusServiceUnavailable))
@@ -341,7 +349,7 @@ var _ = Describe("handleStream first-response error", func() {
 		httpCtx := newCompletionsRequestCtx("")
 		aborted := make(chan struct{})
 		var abortOnce sync.Once
-		handedOff := c.handleStream(httpCtx, failed(), &textComplHTTPRespBuilder{transport: transport}, 1,
+		handedOff := c.handleStream(httpCtx, failed(), &textComplHTTPRespBuilder{transport: transport}, 1, nil,
 			func() { abortOnce.Do(func() { close(aborted) }) })
 
 		// The other sub-requests are stopped before the client reads anything.
@@ -357,6 +365,27 @@ var _ = Describe("handleStream first-response error", func() {
 		Expect(frames[0]).To(ContainSubstring("waiting requests queue is full"))
 		Expect(frames[1]).To(Equal("data: [DONE]"))
 	})
+
+	DescribeTable("gives back the X-Stream-Failure value of the failed request",
+		func(inBand bool, value string) {
+			transport := &streamErrorRecorder{inBand: inBand}
+			c := &Communication{logger: klog.Background(), transport: transport}
+			req := &api.ChatCompletionsRequest{}
+			Expect(applyStreamFailureHeader(req, value)).To(BeNil())
+			httpCtx := newCompletionsRequestCtx("")
+			if c.handleStream(httpCtx, failed(), &textComplHTTPRespBuilder{transport: transport}, 1,
+				req.StreamFailure(), func() {}) {
+				_, err := io.ReadAll(httpCtx.Response.BodyStream())
+				Expect(err).NotTo(HaveOccurred())
+			}
+
+			retry := &api.ChatCompletionsRequest{}
+			Expect(applyStreamFailureHeader(retry, value)).To(BeNil())
+			Expect(retry.StreamFailure()).NotTo(BeNil())
+		},
+		Entry("with an error status", false, "abort;after=2;id=unit-first-error-status"),
+		Entry("with an error frame", true, "abort;after=2;id=unit-first-error-frame"),
+	)
 })
 
 // The choices of one request can end with different finish reasons: under a
@@ -395,13 +424,71 @@ var _ = Describe("sendStream cache_threshold choice", func() {
 
 		c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
 		httpCtx := &fasthttp.RequestCtx{}
-		c.sendStream(httpCtx, merged, &textComplHTTPRespBuilder{transport: c.transport}, 2, first, func() {})
+		c.sendStream(httpCtx, merged, &textComplHTTPRespBuilder{transport: c.transport}, 2, first, nil, func() {})
 
 		body, err := io.ReadAll(httpCtx.Response.BodyStream())
 		Expect(err).NotTo(HaveOccurred())
 		Expect(string(body)).To(ContainSubstring(`"index":1,"finish_reason":"cache_threshold"`))
 		Expect(string(body)).NotTo(ContainSubstring(`"error"`))
 		Expect(string(body)).To(ContainSubstring("[DONE]"))
+	})
+})
+
+var _ = Describe("sendStream empty response", func() {
+	stream := func(req endpoint.Request, body string, respBuilder responseBuilder) string {
+		ctx := context.Background()
+		sim := newRunningSim(ctx)
+		Expect(req.Unmarshal([]byte(body))).To(Succeed())
+		req.SetRequestID("empty")
+		numChoices, _, respChan, topErr, _ := sim.HandleRequest(ctx, req)
+		Expect(topErr).To(BeNil())
+		first := <-respChan.Channel
+
+		c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
+		httpCtx := &fasthttp.RequestCtx{}
+		c.sendStream(httpCtx, *respChan, respBuilder, numChoices, first, nil, func() {})
+
+		out, err := io.ReadAll(httpCtx.Response.BodyStream())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(out)).NotTo(ContainSubstring(`"error"`))
+		return string(out)
+	}
+	expectInOrder := func(out string, frames ...string) {
+		rest := out
+		for _, frame := range frames {
+			i := strings.Index(rest, frame)
+			Expect(i).To(BeNumerically(">=", 0), "%q missing or out of order in:\n%s", frame, out)
+			rest = rest[i+len(frame):]
+		}
+	}
+
+	It("opens and finishes a chat choice", func() {
+		body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":""}],"stream":true,"stream_options":{"include_usage":true}}`,
+			common.TestModelName)
+		out := stream(&endpoint.ChatCompletionsRequest{}, body, &chatComplHTTPRespBuilder{transport: fakeTransport{}})
+		expectInOrder(out, `"role":"assistant"`, `"index":0,"finish_reason":"stop"`, `"usage":{"prompt_tokens"`, "data: [DONE]")
+	})
+
+	It("opens and closes a Messages content block", func() {
+		body := fmt.Sprintf(`{"model":%q,"max_tokens":5,"messages":[{"role":"user","content":[{"type":"text","text":""}]}],"stream":true}`,
+			common.TestModelName)
+		out := stream(&endpoint.MessagesRequest{}, body, &messagesHTTPRespBuilder{transport: fakeTransport{}})
+		expectInOrder(out, "event: message_start", "event: content_block_start", "event: content_block_stop",
+			"event: message_delta", `"stop_reason":"end_turn"`, "event: message_stop")
+	})
+
+	It("opens and closes a Responses output item", func() {
+		body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":""}],"stream":true}`, common.TestModelName)
+		out := stream(&endpoint.ResponsesRequest{}, body, &responsesHTTPRespBuilder{transport: fakeTransport{}})
+		expectInOrder(out, "event: response.created", "event: response.in_progress", "event: response.output_item.added",
+			"event: response.content_part.added", "event: response.output_text.done", "event: response.content_part.done",
+			"event: response.output_item.done", "event: response.completed")
+	})
+
+	It("sends the finish reason of a generate output", func() {
+		body := fmt.Sprintf(`{"model":%q,"token_ids":[],"sampling_params":{"max_tokens":5},"stream":true}`, common.TestModelName)
+		out := stream(&endpoint.GenerateRequest{}, body, &generateHTTPRespBuilder{})
+		expectInOrder(out, `"finish_reason":"stop"`, "data: [DONE]")
 	})
 })
 
@@ -435,7 +522,7 @@ var _ = Describe("sendStream finish_reason per choice", func() {
 
 			c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
 			httpCtx := &fasthttp.RequestCtx{}
-			c.sendStream(httpCtx, merged, builder, 2, first, func() {})
+			c.sendStream(httpCtx, merged, builder, 2, first, nil, func() {})
 
 			out, err := io.ReadAll(httpCtx.Response.BodyStream())
 			Expect(err).NotTo(HaveOccurred())
@@ -482,7 +569,7 @@ var _ = Describe("sendStream finish_reason per choice", func() {
 
 		c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
 		httpCtx := &fasthttp.RequestCtx{}
-		c.sendStream(httpCtx, merged, &chatComplHTTPRespBuilder{transport: fakeTransport{}}, 2, first, func() {})
+		c.sendStream(httpCtx, merged, &chatComplHTTPRespBuilder{transport: fakeTransport{}}, 2, first, nil, func() {})
 
 		out, err := io.ReadAll(httpCtx.Response.BodyStream())
 		Expect(err).NotTo(HaveOccurred())
@@ -514,7 +601,7 @@ var _ = Describe("sendStream finish_reason per choice", func() {
 			var out []byte
 			if stream {
 				first := <-respChan.Channel
-				c.sendStream(httpCtx, *respChan, builder, numChoices, first, func() {})
+				c.sendStream(httpCtx, *respChan, builder, numChoices, first, nil, func() {})
 				var err error
 				out, err = io.ReadAll(httpCtx.Response.BodyStream())
 				Expect(err).NotTo(HaveOccurred())
@@ -564,7 +651,7 @@ var _ = Describe("sendStream responses events", func() {
 
 		c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
 		httpCtx := &fasthttp.RequestCtx{}
-		c.sendStream(httpCtx, *respChan, &responsesHTTPRespBuilder{}, 1, first, func() {})
+		c.sendStream(httpCtx, *respChan, &responsesHTTPRespBuilder{}, 1, first, nil, func() {})
 
 		out, err := io.ReadAll(httpCtx.Response.BodyStream())
 		Expect(err).NotTo(HaveOccurred())
@@ -682,7 +769,7 @@ var _ = Describe("Responses response envelopes", func() {
 		}
 
 		first := <-respChan.Channel
-		c.sendStream(httpCtx, *respChan, &responsesHTTPRespBuilder{}, 1, first, func() {})
+		c.sendStream(httpCtx, *respChan, &responsesHTTPRespBuilder{}, 1, first, nil, func() {})
 		out, err := io.ReadAll(httpCtx.Response.BodyStream())
 		Expect(err).NotTo(HaveOccurred())
 		var lastType string
@@ -882,4 +969,218 @@ var _ = Describe("handleHTTP abort", func() {
 		Expect(recorder.ctx.Done()).To(BeClosed())
 		Eventually(sim.OpenRequests).Should(BeZero())
 	})
+})
+
+// vLLM reports text_offset in characters (Python's len), as the OpenAI API
+// does, so a multi-byte UTF-8 character advances the offset by one, not by its
+// byte length.
+var _ = Describe("Text completions logprobs text_offset", func() {
+	const prompt = "Café au lait in 東京 costs ¥500 🙂 today"
+
+	// checkOffsets checks that every token's text_offset is the number of
+	// characters of the text before it.
+	checkOffsets := func(tokens []string, offsets []int) {
+		Expect(strings.Join(tokens, "")).To(Equal(prompt))
+		Expect(offsets).To(HaveLen(len(tokens)))
+		text := ""
+		for i, tok := range tokens {
+			Expect(offsets[i]).To(Equal(utf8.RuneCountInString(text)), "text_offset of token %d (%q)", i, tok)
+			text += tok
+		}
+	}
+
+	DescribeTable("counts characters, not bytes",
+		func(stream bool) {
+			// The prompt has multi-byte characters, so a byte count would differ.
+			Expect(utf8.RuneCountInString(prompt)).NotTo(Equal(len(prompt)))
+
+			ctx := context.Background()
+			sim := newRunningSim(ctx)
+
+			req := &endpoint.TextCompletionsParsedRequest{}
+			Expect(req.Unmarshal([]byte(fmt.Sprintf(`{"model":%q,"prompt":%q,"logprobs":1,"stream":%t}`,
+				common.TestModelName, prompt, stream)))).To(Succeed())
+			req.SetRequestID("text-offset")
+			numChoices, isStream, respChan, topErr, _ := sim.HandleRequest(ctx, req)
+			Expect(topErr).To(BeNil())
+			Expect(isStream).To(Equal(stream))
+
+			c := &Communication{logger: klog.Background(), transport: fakeTransport{}}
+			httpCtx := &fasthttp.RequestCtx{}
+			builder := &textComplHTTPRespBuilder{transport: c.transport}
+
+			var tokens []string
+			var offsets []int
+			if !stream {
+				c.sendNonStream(httpCtx, *respChan, builder, numChoices)
+				Expect(httpCtx.Response.StatusCode()).To(Equal(fasthttp.StatusOK))
+				var resp api.TextCompletionsResponse
+				Expect(json.Unmarshal(httpCtx.Response.Body(), &resp)).To(Succeed())
+				Expect(resp.Choices).To(HaveLen(1))
+				Expect(resp.Choices[0].Logprobs).NotTo(BeNil())
+				tokens = resp.Choices[0].Logprobs.Tokens
+				offsets = resp.Choices[0].Logprobs.TextOffset
+			} else {
+				first := <-respChan.Channel
+				c.sendStream(httpCtx, *respChan, builder, numChoices, first, nil, func() {})
+				body, err := io.ReadAll(httpCtx.Response.BodyStream())
+				Expect(err).NotTo(HaveOccurred())
+				for _, line := range strings.Split(string(body), "\n") {
+					data, ok := strings.CutPrefix(line, "data: ")
+					if !ok || data == "[DONE]" {
+						continue
+					}
+					var chunk api.TextCompletionsResponse
+					Expect(json.Unmarshal([]byte(data), &chunk)).To(Succeed())
+					for _, choice := range chunk.Choices {
+						if choice.Logprobs != nil {
+							tokens = append(tokens, choice.Logprobs.Tokens...)
+							offsets = append(offsets, choice.Logprobs.TextOffset...)
+						}
+					}
+				}
+			}
+			checkOffsets(tokens, offsets)
+		},
+		Entry("non-streaming", false),
+		Entry("streaming", true),
+	)
+})
+
+type usageTestReqCtx struct {
+	endpoint.RequestContext
+	req endpoint.Request
+}
+
+func (r usageTestReqCtx) Request() endpoint.Request { return r.req }
+
+type usageTestRespCtx struct {
+	cachedPromptRespCtx
+	reqCtx endpoint.RequestContext
+}
+
+func (r *usageTestRespCtx) RequestContext() endpoint.RequestContext { return r.reqCtx }
+func (r *usageTestRespCtx) SendUsageData() bool                     { return true }
+func (r *usageTestRespCtx) CreationTime() int64                     { return 1 }
+func (r *usageTestRespCtx) TopLogprobs() *int                       { return nil }
+func (r *usageTestRespCtx) ReturnTokenIDs() bool                    { return false }
+
+var _ = Describe("Array prompt cached token usage aggregation", func() {
+	makeChoiceCtx := func(reqID string, promptTokens, completionTokens int, cached *int) *usageTestRespCtx {
+		req := &endpoint.TextCompletionsRequest{}
+		req.SetRequestID(reqID)
+		u := api.Usage{
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
+			TotalTokens:      promptTokens + completionTokens,
+		}
+		if cached != nil {
+			u.PromptTokensDetails = &api.PromptTokensDetails{CachedTokens: *cached}
+		}
+		return &usageTestRespCtx{
+			cachedPromptRespCtx: cachedPromptRespCtx{usage: u},
+			reqCtx:              usageTestReqCtx{req: req},
+		}
+	}
+
+	intPtr := func(v int) *int { return &v }
+
+	DescribeTable("aggregates cached_tokens once per unique prompt across JSON and SSE",
+		func(prompts []struct {
+			id           string
+			promptTokens int
+			cached       *int
+		}, n int, wantPrompt, wantCompletion int, wantCached *int) {
+			contexts := make([]endpoint.ResponseContext, 0, n*len(prompts))
+			tokens := make([]api.Tokenized, 0, n*len(prompts))
+			var firstDetails *api.PromptTokensDetails
+			firstOrigCached := -1
+			for _, p := range prompts {
+				for range n {
+					rc := makeChoiceCtx(p.id, p.promptTokens, 2, p.cached)
+					if firstDetails == nil && rc.usage.PromptTokensDetails != nil {
+						firstDetails = rc.usage.PromptTokensDetails
+						firstOrigCached = firstDetails.CachedTokens
+					}
+					contexts = append(contexts, rc)
+					tokens = append(tokens, api.Tokenized{Strings: []string{"a", "b"}})
+				}
+			}
+
+			builder := &textComplHTTPRespBuilder{transport: fakeTransport{}}
+			fullResp := builder.createResponse(contexts, tokens).(*api.TextCompletionsResponse)
+			sseChunk := builder.createUsageChunk(contexts).(*jsonDataChunk)
+			sseResp := sseChunk.data.(*api.TextCompletionsResponse)
+
+			for _, usage := range []*api.Usage{fullResp.Usage, sseResp.Usage} {
+				Expect(usage).NotTo(BeNil())
+				Expect(usage.PromptTokens).To(Equal(wantPrompt))
+				Expect(usage.CompletionTokens).To(Equal(wantCompletion))
+				Expect(usage.TotalTokens).To(Equal(wantPrompt + wantCompletion))
+				if wantCached == nil {
+					Expect(usage.PromptTokensDetails).To(BeNil())
+				} else {
+					Expect(usage.PromptTokensDetails).NotTo(BeNil())
+					Expect(usage.PromptTokensDetails.CachedTokens).To(Equal(*wantCached))
+				}
+			}
+			if firstDetails != nil {
+				Expect(firstDetails.CachedTokens).To(Equal(firstOrigCached), "must not mutate choice UsageData")
+			}
+		},
+		Entry("cold then warm prompt",
+			[]struct {
+				id           string
+				promptTokens int
+				cached       *int
+			}{
+				{id: "req-a", promptTokens: 24, cached: intPtr(0)},
+				{id: "req-b", promptTokens: 24, cached: intPtr(16)},
+			}, 1, 48, 4, intPtr(16)),
+		Entry("warm then cold prompt",
+			[]struct {
+				id           string
+				promptTokens int
+				cached       *int
+			}{
+				{id: "req-b", promptTokens: 24, cached: intPtr(16)},
+				{id: "req-a", promptTokens: 24, cached: intPtr(0)},
+			}, 1, 48, 4, intPtr(16)),
+		Entry("two warm prompts",
+			[]struct {
+				id           string
+				promptTokens int
+				cached       *int
+			}{
+				{id: "req-a", promptTokens: 24, cached: intPtr(8)},
+				{id: "req-b", promptTokens: 24, cached: intPtr(16)},
+			}, 1, 48, 4, intPtr(24)),
+		Entry("two warm prompts with n=2 counts each prompt once",
+			[]struct {
+				id           string
+				promptTokens int
+				cached       *int
+			}{
+				{id: "req-a", promptTokens: 24, cached: intPtr(8)},
+				{id: "req-b", promptTokens: 24, cached: intPtr(16)},
+			}, 2, 48, 8, intPtr(24)),
+		Entry("nil then warm prompt details",
+			[]struct {
+				id           string
+				promptTokens int
+				cached       *int
+			}{
+				{id: "req-a", promptTokens: 24, cached: nil},
+				{id: "req-b", promptTokens: 24, cached: intPtr(16)},
+			}, 1, 48, 4, intPtr(16)),
+		Entry("all nil prompt details preserves nil",
+			[]struct {
+				id           string
+				promptTokens int
+				cached       *int
+			}{
+				{id: "req-a", promptTokens: 24, cached: nil},
+				{id: "req-b", promptTokens: 24, cached: nil},
+			}, 1, 48, 4, nil),
+	)
 })

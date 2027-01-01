@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/valyala/fasthttp"
 
@@ -133,8 +134,11 @@ func aggregateUsage(respCtxPerChoice []endpoint.ResponseContext) *api.Usage {
 		if !seenIDs[id] {
 			seenIDs[id] = true
 			agg.PromptTokens += u.PromptTokens
-			if u.PromptTokensDetails != nil && agg.PromptTokensDetails == nil {
-				agg.PromptTokensDetails = u.PromptTokensDetails
+			if details := u.PromptTokensDetails; details != nil {
+				if agg.PromptTokensDetails == nil {
+					agg.PromptTokensDetails = &api.PromptTokensDetails{}
+				}
+				agg.PromptTokensDetails.CachedTokens += details.CachedTokens
 			}
 		}
 	}
@@ -164,6 +168,47 @@ func aggregateChatUsage(respCtxPerChoice []endpoint.ResponseContext, includeReas
 // shared boilerplate; override only what differs.
 type baseRespBuilder struct{}
 
+// requestedPromptTokenIDs returns the prompt token ids to send, or nil unless the request set
+// return_token_ids. Chat completions go through chatComplHTTPRespBuilder.promptTokenIDs instead.
+func requestedPromptTokenIDs(respCtx endpoint.ResponseContext) []uint32 {
+	req := respCtx.RequestContext().Request()
+	if !req.GetReturnTokenIDs() || req.TokenizedPrompt() == nil {
+		return nil
+	}
+	return req.TokenizedPrompt().Tokens
+}
+
+// requestedMMMetadata returns the prompt's multimodal placeholder ranges and hashes when
+// return_token_ids is set and the prompt carries multimodal features.
+func requestedMMMetadata(respCtx endpoint.ResponseContext) (map[string][]api.RenderPlaceholder, map[string][]string) {
+	req := respCtx.RequestContext().Request()
+	if !req.GetReturnTokenIDs() {
+		return nil, nil
+	}
+	features := req.MMFeatures()
+	if features == nil {
+		return nil, nil
+	}
+	var placeholders map[string][]api.RenderPlaceholder
+	if len(features.MMPlaceholders) > 0 {
+		placeholders = features.MMPlaceholders
+	}
+	var hashes map[string][]string
+	if len(features.MMHashes) > 0 {
+		hashes = features.MMHashes
+	}
+	return placeholders, hashes
+}
+
+// requestedOutputTokenIDs returns tokens' ids to send, or nil unless the request set
+// return_token_ids. Chat completions go through chatComplHTTPRespBuilder.outputTokenIDs instead.
+func requestedOutputTokenIDs(respCtx endpoint.ResponseContext, tokens *api.Tokenized) []uint32 {
+	if tokens == nil || !respCtx.RequestContext().Request().GetReturnTokenIDs() {
+		return nil
+	}
+	return tokens.Tokens
+}
+
 func (*baseRespBuilder) createInitialChunk(_ endpoint.ResponseContext) sseChunk      { return nil }
 func (*baseRespBuilder) createFirstChunk(_ endpoint.ResponseContext, _ int) sseChunk { return nil }
 func (*baseRespBuilder) createDoneChunk() sseChunk                                   { return &doneMarker{} }
@@ -180,20 +225,36 @@ type textComplHTTPRespBuilder struct {
 	// per-choice position and text offset of the next streamed token
 	tokenPos   map[int]int
 	textOffset map[int]int
+	// choices whose prompt token ids were already streamed
+	promptIDsSent map[int]bool
+	// choices whose echoed prompt was already streamed
+	echoed map[int]bool
+}
+
+// echoedPrompt returns the prompt that the request asks to prepend to the text of its choice, or an empty
+// string if it does not ask for it. A prompt given as token ids is not echoed.
+func echoedPrompt(respCtx endpoint.ResponseContext) string {
+	req, ok := respCtx.RequestContext().Request().(*endpoint.TextCompletionsRequest)
+	if !ok || !req.Echo || req.Prompt.IsTokens() {
+		return ""
+	}
+	return req.Prompt.Text
 }
 
 func (respBuilder *textComplHTTPRespBuilder) createResponse(respCtxPerChoice []endpoint.ResponseContext,
 	tokens []api.Tokenized) any {
 	respCtx := respCtxPerChoice[0]
 	baseResp := api.CreateBaseCompletionsResponse(
-		time.Now().Unix(), respCtx.DisplayModel(), aggregateUsage(respCtxPerChoice), respCtx.RequestID(), respCtx.DoRemoteDecode())
+		time.Now().Unix(), respCtx.DisplayModel(), aggregateUsage(respCtxPerChoice), respCtx.RequestID(), respCtx.PrefillKVParams())
 
 	choices := make([]api.TextRespChoice, len(tokens))
 	for i, t := range tokens {
 		choiceCtx := respCtxPerChoice[i]
 		baseChoice := api.CreateBaseResponseChoice(i, choiceCtx.FinishReason())
-		respText := strings.Join(t.Strings, "")
+		respText := echoedPrompt(choiceCtx) + strings.Join(t.Strings, "")
 		choice := respBuilder.transport.DecorateTextChoice(api.CreateTextRespChoice(baseChoice, respText))
+		choice.PromptTokenIDs = requestedPromptTokenIDs(choiceCtx)
+		choice.TokenIDs = requestedOutputTokenIDs(choiceCtx, &t)
 
 		// Generate logprobs if requested for text completion
 		if choiceCtx.TopLogprobs() != nil {
@@ -221,7 +282,7 @@ func (respBuilder *textComplHTTPRespBuilder) createUsageChunk(respCtxPerChoice [
 		return nil
 	}
 	baseChunk := api.CreateBaseCompletionsResponse(
-		respCtx.CreationTime(), respCtx.DisplayModel(), aggregateUsage(respCtxPerChoice), respCtx.RequestID(), false)
+		respCtx.CreationTime(), respCtx.DisplayModel(), aggregateUsage(respCtxPerChoice), respCtx.RequestID(), nil)
 	baseChunk.Object = api.TextCompletionObject
 	return &jsonDataChunk{data: api.CreateTextCompletionsResponse(baseChunk, []api.TextRespChoice{})}
 }
@@ -232,15 +293,30 @@ func (respBuilder *textComplHTTPRespBuilder) createChunk(respCtx endpoint.Respon
 	tool *api.ToolCall, role string, finishReason *string, choiceIdx int) sseChunk {
 
 	baseChunk := api.CreateBaseCompletionsResponse(
-		respCtx.CreationTime(), respCtx.DisplayModel(), nil, respCtx.RequestID(), false)
+		respCtx.CreationTime(), respCtx.DisplayModel(), nil, respCtx.RequestID(), nil)
 	baseChunk.Object = api.TextCompletionObject
 
 	var tokensStr string
 	if tokens != nil {
 		tokensStr = strings.Join(tokens.Strings, "")
+		if !respBuilder.echoed[choiceIdx] {
+			if respBuilder.echoed == nil {
+				respBuilder.echoed = make(map[int]bool)
+			}
+			respBuilder.echoed[choiceIdx] = true
+			tokensStr = echoedPrompt(respCtx) + tokensStr
+		}
 	}
 	choice := respBuilder.transport.DecorateTextChoice(
 		api.CreateTextRespChoice(api.CreateBaseResponseChoice(choiceIdx, finishReason), tokensStr))
+	choice.TokenIDs = requestedOutputTokenIDs(respCtx, tokens)
+	if ids := requestedPromptTokenIDs(respCtx); ids != nil && !respBuilder.promptIDsSent[choiceIdx] {
+		if respBuilder.promptIDsSent == nil {
+			respBuilder.promptIDsSent = make(map[int]bool)
+		}
+		choice.PromptTokenIDs = ids
+		respBuilder.promptIDsSent[choiceIdx] = true
+	}
 
 	// Generate logprobs if requested and tokens is not empty
 	if respCtx.TopLogprobs() != nil && tokens != nil && len(tokens.Strings) > 0 {
@@ -257,7 +333,7 @@ func (respBuilder *textComplHTTPRespBuilder) createChunk(respCtx endpoint.Respon
 				logprobs.TextOffset = append(logprobs.TextOffset, respBuilder.textOffset[choiceIdx])
 			}
 			respBuilder.tokenPos[choiceIdx]++
-			respBuilder.textOffset[choiceIdx] += len(tok)
+			respBuilder.textOffset[choiceIdx] += utf8.RuneCountInString(tok)
 		}
 		if len(logprobs.Tokens) > 0 {
 			choice.Logprobs = logprobs
@@ -297,13 +373,50 @@ type chatComplHTTPRespBuilder struct {
 	// reasoning budget needs that count and logprobs need the position of the next
 	// token, which is the same number, so one always-advancing counter serves both.
 	tokenPos map[int]int
+	// choices whose prompt token ids were already streamed
+	promptIDsSent map[int]bool
+}
+
+// promptTokenIDs returns the prompt token ids to send, or nil unless the request set
+// return_token_ids and the engine returns token ids on chat completions.
+func (respBuilder *chatComplHTTPRespBuilder) promptTokenIDs(respCtx endpoint.ResponseContext) []uint32 {
+	if !respBuilder.transport.ChatReturnTokenIDs() {
+		return nil
+	}
+	return requestedPromptTokenIDs(respCtx)
+}
+
+// firstChunkPromptTokenIDs returns the prompt token ids to stream in a chunk of choiceIdx, or nil
+// unless promptTokenIDs has them and no earlier chunk of that choice carried them. The role chunk
+// is usually a choice's first, but a choice that cache_threshold ends before any token has none.
+func (respBuilder *chatComplHTTPRespBuilder) firstChunkPromptTokenIDs(respCtx endpoint.ResponseContext,
+	choiceIdx int) []uint32 {
+	ids := respBuilder.promptTokenIDs(respCtx)
+	if ids == nil || respBuilder.promptIDsSent[choiceIdx] {
+		return nil
+	}
+	if respBuilder.promptIDsSent == nil {
+		respBuilder.promptIDsSent = make(map[int]bool)
+	}
+	respBuilder.promptIDsSent[choiceIdx] = true
+	return ids
+}
+
+// outputTokenIDs returns tokens' ids to send, or nil unless the request set
+// return_token_ids and the engine returns token ids on chat completions.
+func (respBuilder *chatComplHTTPRespBuilder) outputTokenIDs(respCtx endpoint.ResponseContext,
+	tokens *api.Tokenized) []uint32 {
+	if !respBuilder.transport.ChatReturnTokenIDs() {
+		return nil
+	}
+	return requestedOutputTokenIDs(respCtx, tokens)
 }
 
 func (respBuilder *chatComplHTTPRespBuilder) createResponse(respCtxPerChoice []endpoint.ResponseContext,
 	tokens []api.Tokenized) any {
 	respCtx := respCtxPerChoice[0]
 	baseResp := api.CreateBaseCompletionsResponse(
-		time.Now().Unix(), respCtx.DisplayModel(), aggregateChatUsage(respCtxPerChoice, respBuilder.includeReasoningUsage), respCtx.RequestID(), respCtx.DoRemoteDecode())
+		time.Now().Unix(), respCtx.DisplayModel(), aggregateChatUsage(respCtxPerChoice, respBuilder.includeReasoningUsage), respCtx.RequestID(), respCtx.PrefillKVParams())
 	baseResp.Object = api.ChatCompletionObject
 
 	choices := make([]api.ChatRespChoice, len(tokens))
@@ -347,6 +460,7 @@ func (respBuilder *chatComplHTTPRespBuilder) createResponse(respCtxPerChoice []e
 		}
 
 		choice := respBuilder.transport.DecorateChatChoice(api.CreateChatRespChoice(baseChoice, message))
+		choice.TokenIDs = respBuilder.outputTokenIDs(choiceCtx, &t)
 
 		// Generate logprobs if requested. Positions run over the whole output, reasoning
 		// included, so they stay aligned with the token indices the response reports.
@@ -360,6 +474,7 @@ func (respBuilder *chatComplHTTPRespBuilder) createResponse(respCtxPerChoice []e
 	}
 
 	resp := api.CreateChatCompletionsResponse(baseResp, choices)
+	resp.PromptTokenIDs = respBuilder.promptTokenIDs(respCtx)
 	resp.ECTransferParams = respCtx.ECTransferParams()
 	return resp
 }
@@ -414,7 +529,7 @@ func (respBuilder *chatComplHTTPRespBuilder) createUsageChunk(respCtxPerChoice [
 		return nil
 	}
 	baseChunk := api.CreateBaseCompletionsResponse(
-		respCtx.CreationTime(), respCtx.DisplayModel(), aggregateChatUsage(respCtxPerChoice, respBuilder.includeReasoningUsage), respCtx.RequestID(), false)
+		respCtx.CreationTime(), respCtx.DisplayModel(), aggregateChatUsage(respCtxPerChoice, respBuilder.includeReasoningUsage), respCtx.RequestID(), nil)
 	baseChunk.Object = api.ChatCompletionChunkObject
 	return &jsonDataChunk{data: api.CreateChatCompletionsResponse(baseChunk, []api.ChatRespChoice{})}
 }
@@ -426,9 +541,11 @@ func (respBuilder *chatComplHTTPRespBuilder) createUsageChunk(respCtxPerChoice [
 func (respBuilder *chatComplHTTPRespBuilder) createChunk(respCtx endpoint.ResponseContext, tokens *api.Tokenized,
 	tool *api.ToolCall, role string, finishReason *string, choiceIdx int) sseChunk {
 	// Advance the counter before splitting, so both halves are numbered from where
-	// the previous batch stopped.
+	// the previous batch stopped. Tool-call chunks pass their argument tokens only for
+	// return_token_ids; the counter feeds the reasoning split and logprobs, which tool
+	// calls do not use, so they do not advance it.
 	start := 0
-	if tokens != nil && len(tokens.Strings) > 0 {
+	if tool == nil && tokens != nil && len(tokens.Strings) > 0 {
 		if respBuilder.tokenPos == nil {
 			respBuilder.tokenPos = make(map[int]int)
 		}
@@ -438,7 +555,8 @@ func (respBuilder *chatComplHTTPRespBuilder) createChunk(respCtx endpoint.Respon
 	if tool == nil && tokens != nil && len(tokens.Strings) > 0 && respCtx.ReasoningTokenCount() > 0 {
 		if remaining := respCtx.ReasoningTokenCount() - start; remaining > 0 {
 			n := min(remaining, len(tokens.Strings))
-			reasoning := respBuilder.createReasoningChunk(respCtx, tokens.Strings[:n], start, choiceIdx)
+			reasoning := respBuilder.createReasoningChunk(respCtx,
+				&api.Tokenized{Tokens: tokens.Tokens[:n], Strings: tokens.Strings[:n]}, start, choiceIdx)
 			if n == len(tokens.Strings) {
 				return reasoning
 			}
@@ -468,10 +586,10 @@ func (j *joinedSSEChunks) SSEBytes() ([]byte, error) {
 }
 
 func (respBuilder *chatComplHTTPRespBuilder) createReasoningChunk(
-	respCtx endpoint.ResponseContext, reasoningTokens []string, startPos, choiceIdx int) sseChunk {
-	reasoning := strings.Join(reasoningTokens, "")
+	respCtx endpoint.ResponseContext, reasoningTokens *api.Tokenized, startPos, choiceIdx int) sseChunk {
+	reasoning := strings.Join(reasoningTokens.Strings, "")
 	base := api.CreateBaseCompletionsResponse(
-		respCtx.CreationTime(), respCtx.DisplayModel(), nil, respCtx.RequestID(), false)
+		respCtx.CreationTime(), respCtx.DisplayModel(), nil, respCtx.RequestID(), nil)
 	base.Object = api.ChatCompletionChunkObject
 	var message api.Message
 	message.SetReasoning(respBuilder.transport.ReasoningFieldName(), reasoning)
@@ -479,7 +597,8 @@ func (respBuilder *chatComplHTTPRespBuilder) createReasoningChunk(
 	// Reasoning tokens keep their per-token metadata: vLLM only drops logprobs for them when
 	// the client suppresses reasoning, and the position counter has to advance across both
 	// halves so content logprobs continue where reasoning left off.
-	choice.Logprobs = respBuilder.createLogprobs(reasoningTokens, respCtx, startPos)
+	choice.Logprobs = respBuilder.createLogprobs(reasoningTokens.Strings, respCtx, startPos)
+	choice.TokenIDs = respBuilder.outputTokenIDs(respCtx, reasoningTokens)
 	return &jsonDataChunk{data: api.CreateChatCompletionsRespChunk(base,
 		[]api.ChatRespChunkChoice{respBuilder.transport.DecorateChatChunkChoice(choice)})}
 }
@@ -507,7 +626,7 @@ func (respBuilder *chatComplHTTPRespBuilder) createLogprobs(tokens []string,
 func (respBuilder *chatComplHTTPRespBuilder) createContentChunk(respCtx endpoint.ResponseContext, tokens *api.Tokenized,
 	tool *api.ToolCall, role string, finishReason *string, startPos, choiceIdx int) sseChunk {
 	baseChunk := api.CreateBaseCompletionsResponse(
-		respCtx.CreationTime(), respCtx.DisplayModel(), nil, respCtx.RequestID(), false)
+		respCtx.CreationTime(), respCtx.DisplayModel(), nil, respCtx.RequestID(), nil)
 	baseChunk.Object = api.ChatCompletionChunkObject
 	chunk := api.CreateChatCompletionsRespChunk(baseChunk,
 		[]api.ChatRespChunkChoice{
@@ -517,6 +636,8 @@ func (respBuilder *chatComplHTTPRespBuilder) createContentChunk(respCtx endpoint
 	if len(role) > 0 {
 		chunk.Choices[0].Delta.Role = role
 	}
+	chunk.PromptTokenIDs = respBuilder.firstChunkPromptTokenIDs(respCtx, choiceIdx)
+	chunk.Choices[0].TokenIDs = respBuilder.outputTokenIDs(respCtx, tokens)
 	if tool != nil {
 		chunk.Choices[0].Delta.ToolCalls = []api.ToolCall{*tool}
 	} else if tokens != nil && len(tokens.Strings) > 0 {
@@ -552,7 +673,7 @@ func (b *chatComplHTTPRespBuilder) createImageChunk(respCtx endpoint.ResponseCon
 		return nil
 	}
 	base := api.CreateBaseCompletionsResponse(
-		respCtx.CreationTime(), respCtx.DisplayModel(), nil, respCtx.RequestID(), false)
+		respCtx.CreationTime(), respCtx.DisplayModel(), nil, respCtx.RequestID(), nil)
 	base.Object = api.ChatCompletionChunkObject
 	return &jsonDataChunk{data: api.CreateImageModalityChunk(base, choiceIdx, syntheticImageData)}
 }
@@ -673,9 +794,9 @@ func responsesUsage(usage *api.Usage) *api.ResponsesUsage {
 }
 
 func newResponsesResponse(respCtx endpoint.ResponseContext, createdAt int64, output []api.OutputItem,
-	usage *api.ResponsesUsage, doRemoteDecode bool) *api.ResponsesResponse {
+	usage *api.ResponsesUsage, kvParams *api.KVTransferParams) *api.ResponsesResponse {
 	resp := api.CreateResponsesResponse(respCtx.DisplayModel(), respCtx.RequestID(), createdAt,
-		respCtx.Instructions(), output, usage, doRemoteDecode)
+		respCtx.Instructions(), output, usage, kvParams)
 	if reqCtx := respCtx.RequestContext(); reqCtx != nil {
 		if req, ok := reqCtx.Request().(*endpoint.ResponsesRequest); ok {
 			resp.SetToolSettings(&req.ResponsesRequest)
@@ -717,7 +838,7 @@ func (respBuilder *responsesHTTPRespBuilder) createResponse(respCtxPerChoice []e
 		}
 	}
 
-	resp := newResponsesResponse(respCtx, time.Now().Unix(), output, responsesUsage(usage), respCtx.DoRemoteDecode())
+	resp := newResponsesResponse(respCtx, time.Now().Unix(), output, responsesUsage(usage), respCtx.PrefillKVParams())
 	resp.ECTransferParams = respCtx.ECTransferParams()
 	setIncompleteStatus(resp, respCtx.FinishReason())
 	return resp
@@ -784,7 +905,7 @@ func (respBuilder *responsesHTTPRespBuilder) createUsageChunk(respCtxPerChoice [
 		}
 	}
 
-	resp := newResponsesResponse(respCtx, respCtx.CreationTime(), output, responsesUsage(usage), respCtx.DoRemoteDecode())
+	resp := newResponsesResponse(respCtx, respCtx.CreationTime(), output, responsesUsage(usage), respCtx.PrefillKVParams())
 	resp.ECTransferParams = respCtx.ECTransferParams()
 	setIncompleteStatus(resp, respCtx.FinishReason())
 	eventType := api.ResponsesEventCompleted
@@ -879,7 +1000,7 @@ func (respBuilder *responsesHTTPRespBuilder) createToolChunk(tool *api.ToolCall)
 }
 
 func (respBuilder *responsesHTTPRespBuilder) createInitialChunk(respCtx endpoint.ResponseContext) sseChunk {
-	resp := newResponsesResponse(respCtx, respCtx.CreationTime(), nil, nil, false)
+	resp := newResponsesResponse(respCtx, respCtx.CreationTime(), nil, nil, nil)
 	resp.Status = api.ResponsesStatusInProgress
 	created := api.ResponsesResponseEvent{Type: api.ResponsesEventCreated,
 		SequenceNumber: respBuilder.nextSequenceNumber(), Response: resp}
@@ -1010,7 +1131,6 @@ var _ responseBuilder = (*responsesHTTPRespBuilder)(nil)
 type decisionHTTPRespBuilder struct {
 	baseRespBuilder
 	request    *endpoint.DecisionRequest
-	build      func(*endpoint.DecisionRequest, string, api.OpenAIDecisionUsage) any
 	parseError func(*fasthttp.RequestCtx, error) bool
 }
 
@@ -1026,7 +1146,7 @@ func (b *decisionHTTPRespBuilder) createResponse(contexts []endpoint.ResponseCon
 		}
 	}
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-	return b.build(b.request, contexts[0].DisplayModel(), api.OpenAIDecisionUsage{
+	return b.request.Protocol.BuildResponse(b.request, contexts[0].DisplayModel(), api.OpenAIDecisionUsage{
 		DecisionUsage:      api.DecisionUsage{InputTokens: usage.PromptTokens, OutputTokens: usage.CompletionTokens},
 		InputTokensDetails: api.InputTokensDetails{CachedTokens: usage.PromptTokensDetails.CachedTokens},
 		TotalTokens:        usage.TotalTokens,
@@ -1046,7 +1166,10 @@ func (*decisionHTTPRespBuilder) createLastChunk(endpoint.ResponseContext, string
 
 var _ responseBuilder = (*decisionHTTPRespBuilder)(nil)
 
-type generateHTTPRespBuilder struct{ baseRespBuilder }
+type generateHTTPRespBuilder struct {
+	baseRespBuilder
+	promptIDsSent bool
+}
 
 func (respBuilder *generateHTTPRespBuilder) createResponse(respCtxPerChoice []endpoint.ResponseContext,
 	tokens []api.Tokenized) any {
@@ -1055,17 +1178,22 @@ func (respBuilder *generateHTTPRespBuilder) createResponse(respCtxPerChoice []en
 	if len(tokens) > 0 {
 		tokenIDs = tokens[0].Tokens
 	}
+	mmPlaceholders, mmHashes := requestedMMMetadata(respCtx)
 	choice := api.GenerateRespChoice{TokenIDs: tokenIDs}
 	choice.Index = 0
 	choice.FinishReason = respCtx.FinishReason()
 	resp := &api.GenerateResponse{
+		Created:          time.Now().Unix(),
+		Usage:            aggregateUsage(respCtxPerChoice),
 		Choices:          []api.GenerateRespChoice{choice},
 		GenRequestID:     respCtx.RequestID(),
+		PromptTokenIDs:   requestedPromptTokenIDs(respCtx),
+		MMPlaceholders:   mmPlaceholders,
+		MMHashes:         mmHashes,
 		ECTransferParams: respCtx.ECTransferParams(),
 	}
-	if respCtx.DoRemoteDecode() {
-		resp.KVParams = api.BuildPrefillKVTransferParams()
-	}
+	resp.Model = respCtx.DisplayModel()
+	resp.KVParams = respCtx.PrefillKVParams()
 	return resp
 }
 
@@ -1089,10 +1217,18 @@ func (respBuilder *generateHTTPRespBuilder) createChunk(respCtx endpoint.Respons
 	if tokens != nil {
 		choice.TokenIDs = tokens.Tokens
 	}
-	return &jsonDataChunk{data: &api.GenerateStreamResponse{
+	chunk := &api.GenerateStreamResponse{
 		RequestID: respCtx.RequestID(),
 		Choices:   []api.GenerateRespChoice{choice},
-	}}
+	}
+	if !respBuilder.promptIDsSent {
+		if ids := requestedPromptTokenIDs(respCtx); ids != nil {
+			chunk.PromptTokenIDs = ids
+			chunk.MMPlaceholders, chunk.MMHashes = requestedMMMetadata(respCtx)
+			respBuilder.promptIDsSent = true
+		}
+	}
+	return &jsonDataChunk{data: chunk}
 }
 
 func (respBuilder *generateHTTPRespBuilder) createLastChunk(respCtx endpoint.ResponseContext, finishReason string, choiceIdx int) sseChunk {
@@ -1102,6 +1238,35 @@ func (respBuilder *generateHTTPRespBuilder) createLastChunk(respCtx endpoint.Res
 func (*generateHTTPRespBuilder) sendFinishReasonWithTokens() bool { return true }
 
 var _ responseBuilder = (*generateHTTPRespBuilder)(nil)
+
+// singleOutputHTTPRespBuilder implements responseBuilder for a route of the
+// engine's own API, whose bodies output builds.
+type singleOutputHTTPRespBuilder struct {
+	baseRespBuilder
+	output func(endpoint.ResponseContext, *api.Tokenized, *string) any
+}
+
+func (b *singleOutputHTTPRespBuilder) createResponse(respCtxPerChoice []endpoint.ResponseContext,
+	tokens []api.Tokenized) any {
+	return b.output(respCtxPerChoice[0], &tokens[0], respCtxPerChoice[0].FinishReason())
+}
+
+func (*singleOutputHTTPRespBuilder) createUsageChunk([]endpoint.ResponseContext) sseChunk {
+	return nil
+}
+
+func (b *singleOutputHTTPRespBuilder) createChunk(respCtx endpoint.ResponseContext, tokens *api.Tokenized,
+	_ *api.ToolCall, _ string, finishReason *string, _ int) sseChunk {
+	return &jsonDataChunk{data: b.output(respCtx, tokens, finishReason)}
+}
+
+func (*singleOutputHTTPRespBuilder) createLastChunk(endpoint.ResponseContext, string, int) sseChunk {
+	return nil
+}
+
+func (*singleOutputHTTPRespBuilder) sendFinishReasonWithTokens() bool { return true }
+
+var _ responseBuilder = (*singleOutputHTTPRespBuilder)(nil)
 
 // messagesHTTPRespBuilder implements responseBuilder for /v1/messages (Anthropic Messages API).
 type messagesHTTPRespBuilder struct {
@@ -1179,7 +1344,7 @@ func (b *messagesHTTPRespBuilder) createResponse(respCtxPerChoice []endpoint.Res
 		b.stopReason(finishReason),
 		content,
 		messagesUsage(respCtx, usage.CompletionTokens),
-		respCtx.DoRemoteDecode(),
+		respCtx.PrefillKVParams(),
 	)
 	resp.ECTransferParams = respCtx.ECTransferParams()
 	return resp
