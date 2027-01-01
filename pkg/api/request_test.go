@@ -391,6 +391,33 @@ var _ = Describe("ResponsesRequest tools and function call input", func() {
 		Entry("true", []string{`true`, `1`, `1.0`, `1e0`, `"1"`, `"t"`, `"true"`, `"Y"`, `"yes"`, `"ON"`}, true),
 	)
 
+	DescribeTable("converts temperature and top_p as vLLM's request model does",
+		func(value string, expected float64) {
+			for _, field := range []string{"temperature", "top_p"} {
+				var req ResponsesRequest
+				Expect(json.Unmarshal([]byte(`{"input":"hello","`+field+`":`+value+`}`), &req)).To(Succeed(), "%s: %s", field, value)
+				got := req.Temperature
+				if field == "top_p" {
+					got = req.TopP
+				}
+				Expect(got).To(HaveValue(Equal(expected)), "%s: %s", field, value)
+			}
+		},
+		Entry("number", `0.3`, 0.3),
+		Entry("numeric string", `"0.3"`, 0.3),
+		Entry("padded exponent string", `" 1e-1 "`, 0.1),
+		Entry("true", `true`, 1.0),
+		Entry("false", `false`, 0.0),
+	)
+
+	It("converts background using the upstream boolean forms", func() {
+		for value, expected := range map[string]bool{`"yes"`: true, `"1"`: true, `1`: true, `"off"`: false, `0`: false, `null`: false} {
+			var req ResponsesRequest
+			Expect(json.Unmarshal([]byte(`{"input":"hello","background":`+value+`}`), &req)).To(Succeed(), "background: %s", value)
+			Expect(req.Background).To(Equal(expected), "background: %s", value)
+		}
+	})
+
 	DescribeTable("clears parallel_tool_calls on a reused request",
 		func(body string) {
 			var req ResponsesRequest
