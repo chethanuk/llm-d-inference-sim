@@ -46,6 +46,7 @@ import (
 	"github.com/llm-d/llm-d-inference-sim/pkg/common"
 	"github.com/llm-d/llm-d-inference-sim/pkg/communication"
 	"github.com/llm-d/llm-d-inference-sim/pkg/engine"
+	"github.com/llm-d/llm-d-inference-sim/pkg/eventtest"
 	"github.com/llm-d/llm-d-inference-sim/pkg/kvcache"
 	"github.com/llm-d/llm-d-inference-sim/pkg/simulator"
 	"github.com/llm-d/llm-d-inference-sim/pkg/tokenizer"
@@ -636,6 +637,7 @@ var _ = Describe("Server", forEachEngine(func() {
 					resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 					Expect(err).NotTo(HaveOccurred())
 					Expect(resp.Body.Close()).To(Succeed())
+					Expect(resp.StatusCode).To(Equal(http.StatusRequestEntityTooLarge))
 					Expect(conn.Close()).To(Succeed())
 
 					ids := resp.Header.Values(communication.RequestIDHeader)
@@ -652,6 +654,31 @@ var _ = Describe("Server", forEachEngine(func() {
 			},
 			Entry("when enabled", true),
 			Entry("not when disabled", false),
+		)
+
+		DescribeTable("is generated on the error for headers the server cannot read",
+			func(request string, status int) {
+				client, err := startServerWithArgs(context.TODO(), []string{"cmd", "--model", common.TestModelName,
+					"--enable-request-id-headers"})
+				Expect(err).NotTo(HaveOccurred())
+
+				conn, err := client.Transport.(*http.Transport).DialContext(context.TODO(), "", "")
+				Expect(err).NotTo(HaveOccurred())
+				_, err = io.WriteString(conn, request)
+				Expect(err).NotTo(HaveOccurred())
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(resp.Body.Close()).To(Succeed())
+				Expect(conn.Close()).To(Succeed())
+				Expect(resp.StatusCode).To(Equal(status))
+
+				ids := resp.Header.Values(communication.RequestIDHeader)
+				Expect(ids).To(HaveLen(1))
+				Expect(uuid.Validate(ids[0])).To(Succeed())
+			},
+			Entry("too large", "GET /health?"+strings.Repeat("a", 1<<20)+" HTTP/1.1\r\nHost: localhost\r\n\r\n",
+				http.StatusRequestHeaderFieldsTooLarge),
+			Entry("malformed", "not a request\r\n\r\n", http.StatusBadRequest),
 		)
 
 		It("is on an error from the shared data-parallel port", func() {
@@ -1240,7 +1267,7 @@ var _ = Describe("Server sleep mode", Ordered, withEngine(vllmEngine, func() {
 		//nolint
 		defer sub.Close()
 
-		var requests backgroundRequests
+		var requests eventtest.Senders
 		// Send a request, check that a kv event BlockStored was sent
 		requests.Go(sub, func() {
 			time.Sleep(200 * time.Millisecond)
@@ -1548,12 +1575,22 @@ func TestDecisionAPI(t *testing.T) {
 			status int
 		}{
 			{"/v1/systemone", http.StatusUnprocessableEntity},
-			{"/v1/decisions", http.StatusNotFound},
+			{"/v1/decisions", http.StatusBadRequest},
 		} {
 			resp, err := client.Post("http://localhost"+tc.path, "application/json", strings.NewReader(`{}`))
 			g.Expect(err).NotTo(HaveOccurred())
+			body, err := io.ReadAll(resp.Body)
+			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(resp.Body.Close()).To(Succeed())
 			g.Expect(resp.StatusCode).To(Equal(tc.status), "path: %s", tc.path)
+			var result map[string]json.RawMessage
+			g.Expect(json.Unmarshal(body, &result)).To(Succeed())
+			if tc.path == "/v1/decisions" {
+				g.Expect(string(result["object"])).To(Equal(`"error"`))
+				g.Expect(string(result["code"])).To(Equal(`400`))
+			} else {
+				g.Expect(result["detail"]).NotTo(BeNil())
+			}
 		}
 		g.Expect(sim.OpenRequests()).To(BeZero())
 	})
@@ -1573,7 +1610,7 @@ func TestDecisionAPI(t *testing.T) {
 		for _, question := range parsed.Questions {
 			tokens, _, err := sim.Context.Tokenizer.RenderText(parsed.Input + "\n" + string(question))
 			g.Expect(err).NotTo(HaveOccurred())
-			expected += len(tokens) / 8 * 8
+			expected += (len(tokens) - 1) / 8 * 8
 		}
 		g.Expect(expected).To(BeNumerically(">", 0))
 		for i := range 3 {
@@ -2024,4 +2061,83 @@ var _ = Describe("Request model", forEachEngine(func() {
 			}
 		}
 	})
+}))
+
+var _ = Describe("vLLM /detokenize", withEngine(vllmEngine, func() {
+	postJSON := func(client *http.Client, path, body string) (int, []byte) {
+		resp, err := client.Post("http://localhost"+path, "application/json", strings.NewReader(body))
+		Expect(err).NotTo(HaveOccurred())
+		defer func() {
+			Expect(resp.Body.Close()).To(Succeed())
+		}()
+		respBody, err := io.ReadAll(resp.Body)
+		Expect(err).NotTo(HaveOccurred())
+		return resp.StatusCode, respBody
+	}
+
+	It("round-trips a prompt through /tokenize and /detokenize", func() {
+		client, err := startServer(context.TODO(), common.ModeRandom)
+		Expect(err).NotTo(HaveOccurred())
+
+		status, body := postJSON(client, "/tokenize", `{"prompt":"Hello world"}`)
+		Expect(status).To(Equal(http.StatusOK), string(body))
+		var tokenizeResp api.TokenizeResponse
+		Expect(json.Unmarshal(body, &tokenizeResp)).To(Succeed())
+		Expect(tokenizeResp.Tokens).NotTo(BeEmpty())
+
+		payload, err := json.Marshal(map[string]any{"tokens": tokenizeResp.Tokens})
+		Expect(err).NotTo(HaveOccurred())
+		status, body = postJSON(client, "/detokenize", string(payload))
+		Expect(status).To(Equal(http.StatusOK), string(body))
+		var detokenizeResp api.DetokenizeResponse
+		Expect(json.Unmarshal(body, &detokenizeResp)).To(Succeed())
+		Expect(detokenizeResp.Prompt).To(Equal("Hello world"))
+	})
+
+	It("renders ids this process has not produced as unknown tokens", func() {
+		client, err := startServer(context.TODO(), common.ModeRandom)
+		Expect(err).NotTo(HaveOccurred())
+
+		status, body := postJSON(client, "/detokenize", `{"tokens":[9707,1879]}`)
+		Expect(status).To(Equal(http.StatusOK), string(body))
+		var detokenizeResp api.DetokenizeResponse
+		Expect(json.Unmarshal(body, &detokenizeResp)).To(Succeed())
+		Expect(detokenizeResp.Prompt).To(Equal("<unk_9707><unk_1879>"))
+	})
+
+	DescribeTable("input validation",
+		func(reqBody string, expectedStatus int, expectedBody string) {
+			client, err := startServer(context.TODO(), common.ModeRandom)
+			Expect(err).NotTo(HaveOccurred())
+
+			status, body := postJSON(client, "/detokenize", reqBody)
+			Expect(status).To(Equal(expectedStatus), string(body))
+			Expect(string(body)).To(ContainSubstring(expectedBody))
+		},
+		Entry("rejects a request without tokens", `{}`,
+			http.StatusBadRequest, "tokens"),
+		Entry("rejects null tokens", `{"tokens":null}`,
+			http.StatusBadRequest, "tokens"),
+		Entry("rejects a negative token id", `{"tokens":[-1]}`,
+			http.StatusBadRequest, "Failed to read and parse detokenize request body"),
+		Entry("rejects a token id that is not an integer", `{"tokens":[1.5]}`,
+			http.StatusBadRequest, "Failed to read and parse detokenize request body"),
+		Entry("decodes an empty token list", `{"tokens":[]}`,
+			http.StatusOK, `"prompt":""`),
+	)
+
+	DescribeTable("model validation",
+		func(reqBody string, expectedStatus int, expectedMsg string) {
+			client, err := startServer(context.TODO(), common.ModeRandom)
+			Expect(err).NotTo(HaveOccurred())
+
+			status, body := postJSON(client, "/detokenize", reqBody)
+			Expect(status).To(Equal(expectedStatus), string(body))
+			Expect(string(body)).To(ContainSubstring(expectedMsg))
+		},
+		Entry("rejects an unknown model", `{"tokens":[1],"model":"unknown-model"}`,
+			http.StatusNotFound, "The model `unknown-model` does not exist."),
+		Entry("accepts a request without a model", `{"tokens":[1]}`,
+			http.StatusOK, `"prompt":`),
+	)
 }))
