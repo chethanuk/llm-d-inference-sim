@@ -28,7 +28,7 @@ import (
 // VLLMFakeMetrics implements common.VLLMFakeMetrics for the vLLM backend.
 type VLLMFakeMetrics struct {
 	// LoraMetrics
-	LoraMetrics []common.LorasMetrics `json:"loras"`
+	LoraMetrics []common.LorasMetrics `yaml:"lorametrics" json:"loras"`
 	LorasString []string              `yaml:"loras" json:"-"`
 
 	// All scalar fields are pointers so that absence (nil) can be

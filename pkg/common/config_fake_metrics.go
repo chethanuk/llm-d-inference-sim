@@ -132,11 +132,11 @@ func (f *FakeMetricWithFunction) UnmarshalJSON(data []byte) error {
 
 type LorasMetrics struct {
 	// RunningLoras is a comma separated list of running LoRAs
-	RunningLoras string `json:"running"`
+	RunningLoras string `yaml:"runningloras" json:"running"`
 	// WaitingLoras is a comma separated list of waiting LoRAs
-	WaitingLoras string `json:"waiting"`
+	WaitingLoras string `yaml:"waitingloras" json:"waiting"`
 	// Timestamp is the timestamp of the metric
-	Timestamp float64 `json:"timestamp"`
+	Timestamp float64 `yaml:"timestamp" json:"timestamp"`
 }
 
 // ValidateFakeCount checks a faked count: non-negative at every value it can

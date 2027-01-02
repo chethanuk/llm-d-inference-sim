@@ -25,7 +25,7 @@ Add `--enable-kvcache` (CLI) or `enable-kvcache: true` (YAML config):
 
 ## Configuration options
 
-All KV cache parameters can be set via CLI flags or the equivalent YAML keys (names are identical). In a YAML config file, all of these except `global-cache-hit-threshold` may be nested under a top-level `kvcache:` key (see the example below); the old flat top-level keys are still accepted for backward compatibility.
+All KV cache parameters can be set via CLI flags or the equivalent YAML keys (names are identical). In a YAML config file, all of these except `global-cache-hit-threshold` and `kv-events-config` may be nested under a top-level `kvcache:` key (see the example below); the old flat top-level keys are still accepted for backward compatibility.
 
 The defaults below apply only once `enable-kvcache` is true. When it is `false` (the default), every other field in this table reports as zero/empty regardless of what was passed on the command line or in the config file, since none of them have any effect while the cache is disabled.
 
